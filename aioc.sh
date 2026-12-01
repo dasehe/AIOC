@@ -470,7 +470,7 @@ EOF
 if [[ ${LOCAL_AI:-none} != none ]]; then cat >>/etc/claude-code/CLAUDE.md <<EOF
 
 # Local AI (runs on the user's own hardware: \`$LOCAL_MODEL\` via $LOCAL_AI at $LOCAL_URL)
-- \`local-ai ask "prompt" [-f file ...]\`: one-shot answer from the local model (`-f -` reads stdin).
+- \`local-ai ask "prompt" [-f file ...]\`: one-shot answer from the local model (\`-f -\` reads stdin).
 - \`local-ai agent "task"\`: the local model works as an agent in ~/work with this same environment and permissions; returns its final report.
 - Use it when the user asks for local compute or for files/tasks that should be processed locally, or to offload bulk work (summaries, classification, drafts). It is weaker than you: give precise tasks and review its output.
 - \`local-ai models\` lists models; \`-m <model>\` picks another one.
