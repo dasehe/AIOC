@@ -972,7 +972,7 @@ do_bypass() {
   case ${1:-status} in
     on)
       [[ $LOCKDOWN != 1 ]] || die "Lockdown is active: run unlock first"
-      [[ -t 0 ]] || die "Se necesita un terminal interactivo"
+      [[ -t 0 ]] || die "An interactive terminal is required"
       local min=${2:-60}
       [[ $min =~ ^[0-9]+$ && $min -ge 1 && $min -le 1440 ]] || die "Minutes: 1-1440"
       command -v whiptail >/dev/null || preflight
