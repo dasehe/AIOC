@@ -1,0 +1,52 @@
+# Commands, paths and files
+
+
+## `aioc <command>` (run as root inside the container)
+
+| Command | What it does |
+|---|---|
+| `install` | First-time wizard (launched by `install.sh`). |
+| `reconfigure` | Change environment, Proxmox access, SSH, security options, linking mode; re-applies everything. |
+| `link` | Link/start the Claude session (Remote Control login, or runner key). |
+| `start` / `stop` / `restart` | Start (and enable on boot), stop (and disable) or restart the session service, e.g. if it was stopped by mistake. |
+| `logs` | Last 60 lines of the service log. |
+| `relink` | Log out and link again (switch Claude account). |
+| `status` | Service state, Internet check, reachability test of a private address, Proxmox API check, last audited calls. |
+| `lockdown` / `unlock` | Panic button: stop the service, remove the token and sudo from the CT / restore. Also cut the network and revoke the token on Proxmox. |
+| `pve-revoke` | Deletes this CT's Proxmox user and token (asks for an admin login once, not stored). |
+| `pve-cmds` | Prints the `pveum` commands to create the user, role, token and ACL on the Proxmox host. |
+| `memory` | Edit your instructions file for Claude. |
+| `backup [file]` / `restore <file>` | Save/restore the persistent memory and workspace (no token, no login) to rebuild a container without losing context. Run `restore` on the fresh container after `install`. |
+| `bypass on [min]` / `off` / `status` | Temporarily allow bypass-permissions mode (1–1440 min, default 60). Remote Control mode only. |
+| `update` | Pull the latest version of the repo and re-apply the configuration (keeps your settings and memory). |
+| `refresh` | Re-apply scripts/config from the current files, no download. |
+| `uninstall` | Remove service, users, Claude Code, configuration **and memory**. |
+
+Environment variables for `install.sh`: `CB_REPO` (owner/repo), `CB_REF` (branch/tag/commit), `CB_HOST`, `CB_URL`, `GH_TOKEN` (private repos).
+
+## Paths inside the container
+
+| Path | Purpose |
+|---|---|
+| `/opt/aioc/` | The repo (updated by `aioc update`). |
+| `/etc/aioc/ct.conf` | Your choices (root only). |
+| `/etc/aioc/bridge.env` | Runtime config + Proxmox token (readable only by `pvebridge`). |
+| `/etc/aioc/pve-ca.pem` | Pinned Proxmox CA. |
+| `/etc/claude-code/managed-settings.json` | Managed Claude Code permissions (generated). |
+| `/etc/claude-code/CLAUDE.md` | Managed instructions: environment rules + import of your instructions (generated). |
+| `/home/claude/memory/INSTRUCTIONS.md` | **Your** rules for Claude (edit freely). |
+| `/home/claude/memory/MEMORY.md` | Notes Claude keeps between sessions. |
+| `/home/claude/work/` | Claude's working directory (included in `backup`). |
+| `/var/log/aioc/audit.log` | Every `pve-api` call (time, node, method, path, parameter names). |
+| `aioc.service` | systemd unit that keeps the Remote Control server running. |
+
+## `pve-api` (what Claude uses for Proxmox)
+
+```
+pve-api GET /nodes
+pve-api GET /nodes/pve1/qemu
+pve-api POST /nodes/pve1/qemu/100/status/start
+pve-api GET /version @192.168.1.11      # pick a node from your configured list
+```
+
+Allowed methods depend on your level; paths are validated; sensitive endpoints (`/access`, consoles, `execute`, start/stop-all) are blocked for non-GET.

@@ -1,0 +1,934 @@
+#!/usr/bin/env bash
+# aioc.sh v1.0 — runs INSIDE a Debian/Ubuntu container (as root).
+# Network limits (Proxmox firewall/VLAN) are managed by you; this script sets up the AI agent (currently Claude Code) inside the CT.
+#   ./aioc.sh [install|reconfigure|link|relink|start|stop|restart|logs|status|lockdown|unlock|pve-cmds|pve-revoke|memory|backup|restore|bypass|update|uninstall]
+set -Eeuo pipefail
+shopt -s inherit_errexit 2>/dev/null || true
+
+CONF_DIR=/etc/aioc
+CONF=$CONF_DIR/ct.conf
+TITLE="AIOC · AI Operations Center"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+trap 'echo "✗ Error at line $LINENO: $BASH_COMMAND" >&2' ERR
+die()  { echo "✗ $*" >&2; exit 1; }
+log()  { echo "▶ $*"; }
+warn() { echo "⚠ $*" >&2; }
+
+cancel() { echo "Cancelled." >&2; exit 1; }
+yn()   { local d=(); [[ ${2:-y} == n ]] && d=(--defaultno); whiptail --title "$TITLE" "${d[@]}" --yesno "$1" 18 78; }
+inp()  { whiptail --title "$TITLE" --inputbox "$1" 12 78 "${2:-}" 3>&1 1>&2 2>&3 || cancel; }
+pass() { whiptail --title "$TITLE" --passwordbox "$1" 10 78 3>&1 1>&2 2>&3 || cancel; }
+msg()  { whiptail --title "$TITLE" --msgbox "$1" 20 78; }
+menu() { local m=$1 d=$2; shift 2; whiptail --title "$TITLE" --default-item "$d" --menu "$m" 22 80 8 "$@" 3>&1 1>&2 2>&3 || cancel; }
+onoff(){ [[ $1 == 1 ]] && echo ON || echo OFF; }
+PASSW=""; PVE_ADMIN_U=""; PVE_ADMIN_P=""
+declare -A SSH_PW=() SSH_ADM=() SSH_APW=() SSH_SUDO=()   # runtime only (never stored): passwords used once to install/create the SSH access
+PVE_AUTO=0   # runtime only: 1 = create the Proxmox user/token with an admin login during apply
+
+VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA)
+defaults() {
+  AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
+  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""
+}
+load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; }
+save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
+need_installed() { [[ -f $CONF ]] || die "Not installed. Run: aioc install"; load; }
+preflight() {
+  [[ $EUID -eq 0 ]] || die "Run as root inside the container"
+  [[ -t 0 ]] || die "An interactive terminal is required"
+  command -v apt-get >/dev/null || die "Debian/Ubuntu only"
+  command -v whiptail >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq whiptail; }
+}
+
+# ───────────── Wizard ─────────────
+sec_env() {
+  local old=$ENV_MODE
+  ENV_MODE=$(menu "Container environment for Claude:" "$ENV_MODE" \
+    sandbox "SANDBOX: works only inside the CT; no sudo/SSH/Proxmox; anything that can reach the network asks you first" \
+    full    "FULL: everything allowed (sudo, install, download, connect); Proxmox and SSH targets are set up in their own steps")
+  if [[ $ENV_MODE != "$old" ]]; then
+    if [[ $ENV_MODE == full ]]; then SEC_ASK=0; else SEC_ASK=1; fi
+  fi
+  if [[ $ENV_MODE == full ]]; then
+    msg "FULL environment: Claude becomes effectively root inside the CT (passwordless sudo).\n\nIt can read any secret in the CT, including the Proxmox token if you configure one. Your real limits are the Proxmox firewall and the token role: snapshot the CT first."
+  fi
+}
+pve_guided_cfg() {
+  PVE_AUTO=1; PVE_GUIDED=1; PVE_REALM=pam; PVE_PATH=/; PVE_AUTH=token; PVE_INSECURE=0
+  PVE_NAME=$(inp "Name of the user AIOC will create for Claude (Linux account + Proxmox @pam user):" "${PVE_NAME:-claude}")
+  [[ $PVE_NAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { msg "Invalid name (lowercase letters, digits, - and _). Using 'claude'."; PVE_NAME=claude; }
+  PVE_GROUP=$(inp "Proxmox group that holds the permissions (created if missing):" "$PVE_GROUP")
+  PVE_ROLE=$(menu "Permissions given to group $PVE_GROUP when it is created (an existing group is never changed):" "${PVE_ROLE:-Administrator}" \
+    Administrator  "MAXIMUM: full admin on everything, like root" \
+    ClaudeAdmin    "Create/operate/delete guests, snapshots, backups" \
+    ClaudeOperator "Start/stop, snapshots, backups (no create/delete)" \
+    PVEAuditor     "Read-only")
+  case $PVE_ROLE in Administrator|ClaudeAdmin) PVE_LEVEL=admin;; ClaudeOperator) PVE_LEVEL=operator;; *) PVE_LEVEL=readonly;; esac
+  msg "You can change these permissions at any time in Proxmox: Datacenter > Permissions (group $PVE_GROUP). AIOC never overwrites them when you re-run the wizard, and Proxmox always enforces whatever the group has."
+}
+sec_pve() {
+  PVE_LEVEL=$(menu "Claude access level to the Proxmox API (must match the permissions of the Proxmox login Claude will use):" "$PVE_LEVEL" \
+    none     "None (default): pve-api disabled" \
+    readonly "Read-only: GET only" \
+    operator "Read + operate (POST/PUT with confirmation, no DELETE)" \
+    admin    "Modify (POST/PUT/DELETE with confirmation; high risk)")
+  [[ $PVE_LEVEL != none ]] || return 0
+  PVE_HOSTS=$(inp "Proxmox node IP(s) for the API, space-separated:" "$PVE_HOSTS")
+  PVE_INSECURE=0; PVE_AUTO=0; PVE_AUTH=token; PVE_GUIDED=0; PVE_ROLE=""
+  ask_realm() { PVE_REALM=$(menu "Realm of the Proxmox user for Claude:" "$PVE_REALM" \
+      pve "Proxmox VE authentication server: no Linux account (simplest)" \
+      pam "Linux PAM: a real account on the Proxmox host (needed if you also want SSH logins to the host as that user)"); }
+  case $(menu "Which Proxmox login will Claude use? (never root after this setup)" guided \
+    guided "GUIDED (recommended): you type a Proxmox admin login ONCE (e.g. root@pam); AIOC creates user claude@pam, group AI-Administrators, API token and SSH key" \
+    user  "An EXISTING Proxmox user + password that you already created with the permissions you want" \
+    token "An EXISTING API token (user@pve!id=secret), or create one step by step (GUI/commands shown)" \
+    auto  "Create it for me: AIOC makes the user + token using an ADMIN login you type once (never stored)") in
+    user)  PVE_AUTH=password; PVE_USER=$(inp "Proxmox user (realm included), e.g. claude@pve:" "$PVE_USER");;
+    guided) pve_guided_cfg;;
+    auto)  PVE_AUTO=1; ask_realm; PVE_PATH=$(inp "Scope of the new permissions: / (everything), /pool/NAME or /vms/ID:" "$PVE_PATH");;
+    *)     ask_realm; PVE_PATH=$(inp "Scope of the token permissions: / (everything), /pool/NAME or /vms/ID (shown in the commands):" "$PVE_PATH");;
+  esac
+}
+sec_ssh() {
+  local c t h m u adm apw nu sd list x
+  if [[ $SSH_KEYS != yes ]]; then
+    yn "Let Claude SSH from this CT into other machines on your network?\n\nIt gets its own key; you add machines by IP, and AIOC can create a dedicated user on each (with an admin login you type once). Real access to those machines: restrict it on each target." n || { SSH_KEYS=no; SSH_TARGETS=""; return 0; }
+    SSH_KEYS=yes
+  fi
+  while :; do
+    c=$(menu "SSH targets: ${SSH_TARGETS:-none yet}" done \
+      add  "Add a target machine" \
+      rm   "Remove a target" \
+      off  "Disable SSH from this CT" \
+      done "Done")
+    case $c in
+      add)
+        h=$(inp "IP or hostname of the target machine:" "")
+        if [[ ! $h =~ ^[A-Za-z0-9._:-]+$ ]]; then msg "Not valid: use an IP or hostname, e.g. 192.168.1.10"; continue; fi
+        m=$(menu "How should AIOC get SSH access to $h?" create \
+          create  "Create a dedicated user on it (AIOC logs in ONCE with an admin account you give it)" \
+          install "Use an existing account: install this CT's key with that account's password (once)" \
+          key     "The machine already trusts this CT's key (or I will add it by hand)")
+        case $m in
+          create)
+            adm=$(inp "ADMIN account on $h used to create the user (root, or a user with sudo):" root)
+            apw=$(pass "Password of $adm on $h (used once, not stored):")
+            nu=$(inp "Name of the NEW user AIOC will create on $h:" claude)
+            if [[ ! $nu =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then msg "Invalid user name (lowercase letters, digits, - and _)."; continue; fi
+            sd=0; if yn "Give '$nu' passwordless sudo (root-equivalent) on $h?\n\nYes = Claude can administer that machine fully. No = normal user; you can grant more later." "$([[ $ENV_MODE == full ]] && echo y || echo n)"; then sd=1; fi
+            t=$nu@$h; SSH_ADM[$t]=$adm; SSH_APW[$t]=$apw; SSH_SUDO[$t]=$sd;;
+          install) u=$(inp "Existing user on $h:" root); t=$u@$h; SSH_PW[$t]=$(pass "Password of $t (used once, not stored):");;
+          *)       u=$(inp "User on $h:" root); t=$u@$h;;
+        esac
+        [[ " $SSH_TARGETS " == *" $t "* ]] || SSH_TARGETS="${SSH_TARGETS:+$SSH_TARGETS }$t";;
+      rm)
+        [[ -n $SSH_TARGETS ]] || { msg "No targets."; continue; }
+        list=(); for x in $SSH_TARGETS; do list+=("$x" "remove"); done
+        t=$(menu "Remove which target?" "${SSH_TARGETS%% *}" "${list[@]}")
+        SSH_TARGETS=$({ printf '%s\n' $SSH_TARGETS | grep -vxF "$t" || true; } | tr '\n' ' ' | sed 's/ $//')
+        unset 'SSH_PW[$t]' 'SSH_ADM[$t]' 'SSH_APW[$t]' 'SSH_SUDO[$t]' 2>/dev/null || true
+        msg "$t removed from AIOC.\n\nTo revoke access on that machine, delete this CT's key from its ~/.ssh/authorized_keys (the line ending in 'aioc@$(hostname)') or delete the user AIOC created."
+        ;;
+      off) SSH_KEYS=no; SSH_TARGETS=""; SSH_PW=(); SSH_ADM=(); SSH_APW=(); SSH_SUDO=(); return 0;;
+      done) break;;
+    esac
+  done
+  [[ -n $SSH_TARGETS ]] || SSH_KEYS=no
+}
+sec_menu() {
+  local sel k
+  sel=$(whiptail --title "$TITLE" --separate-output --checklist \
+    "Security (ticked = on). Defaults are the recommended ones." 22 90 7 \
+    ASK       "Claude asks for confirmation before acting"                         "$(onoff "$SEC_ASK")" \
+    NOBYPASS  "Forbid 'bypass permissions' mode"                            "$(onoff "$SEC_NOBYPASS")" \
+    LOCKRULES "Managed permission rules only (ignore local 'always allow')"  "$(onoff "$SEC_LOCKRULES")" \
+    AUDIT     "Audit log of Proxmox API calls (audit.log)"                "$(onoff "$SEC_AUDIT")" \
+    UPDATES   "Automatic security updates"                         "$(onoff "$SEC_UPDATES")" \
+    NETTOOLS  "Network tools (nmap, dig, nc, traceroute)"                  "$(onoff "$SEC_NETTOOLS")" \
+    MEMORY    "Persistent instructions and memory (/home/claude/memory)"       "$(onoff "$SEC_MEMORY")" \
+    3>&1 1>&2 2>&3) || cancel
+  for k in ASK NOBYPASS LOCKRULES AUDIT UPDATES NETTOOLS MEMORY; do
+    if grep -qx "$k" <<<"$sel"; then printf -v "SEC_$k" 1; else printf -v "SEC_$k" 0; fi
+  done
+}
+sec_link() {
+  LINK_MODE=$(menu "How is Claude Code linked to your account?" "$LINK_MODE" \
+    remote "Remote Control (Pro/Max/Team/Ent): from claude.ai/code or the app" \
+    runner "Self-hosted environment (Team/Ent, beta)" \
+    manual "No service: you launch claude by hand")
+}
+summary() { cat <<EOF
+AI provider: $(provider_name)
+Environment: $ENV_MODE · Proxmox: $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
+SSH from the CT: $SSH_KEYS $SSH_TARGETS · Linking: $LINK_MODE
+Security: confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY
+Allowed network is controlled by you (Proxmox firewall/VLAN).${PVE_HOSTS:+ Proxmox token: $([[ $PVE_AUTO == 1 ]] && echo 'created automatically with your admin login (not stored)' || { [[ $PVE_AUTH == password ]] && echo "login as $PVE_USER (password stored in the CT)" || echo 'you provide the token'; })}.
+EOF
+}
+
+# ───────────── Manual Proxmox token (commands to run on the host) ─────────────
+PRIV_OP="VM.Audit VM.PowerMgmt VM.Snapshot VM.Backup Datastore.Audit Sys.Audit Pool.Audit SDN.Audit"
+PRIV_AD="$PRIV_OP VM.Snapshot.Rollback VM.Allocate VM.Clone VM.Migrate VM.Config.Disk VM.Config.CPU VM.Config.Memory VM.Config.Network VM.Config.Options VM.Config.HWType VM.Config.Cloudinit Datastore.AllocateSpace Datastore.AllocateTemplate SDN.Use"
+pve_cmds_text() {
+  local uid role path=${PVE_PATH:-/} priv="" tid; tid=$(pve_tid)
+  uid=$(pve_uid); role=$(pve_role); [[ -n $role ]] || role=PVEAuditor
+  case $role in ClaudeOperator) priv=$PRIV_OP;; ClaudeAdmin) priv=$PRIV_AD;; esac
+  echo "# Run these on the PROXMOX HOST shell. They create a restricted user for Claude."
+  if [[ $PVE_REALM == pam ]]; then echo "useradd -m -s /bin/bash ${uid%@*}      # Linux account on the Proxmox host (set a password with: passwd ${uid%@*})"; fi
+  if (( PVE_GUIDED )); then echo "pveum group add $PVE_GROUP --comment 'AI administrators (AIOC)'"; fi
+  local grp=""; if (( PVE_GUIDED )); then grp=" --groups $PVE_GROUP"; fi
+  echo "pveum user add $uid --comment 'AIOC CT $(hostname)'$grp"
+  if [[ -n $priv ]]; then echo "pveum role add $role --privs \"$priv\"     # ignore 'already exists'"; fi
+  if (( PVE_GUIDED )); then
+    echo "pveum user token add $uid $tid --privsep 0     # copy the 'value' (shown only once); it inherits the group's permissions"
+    echo "pveum acl modify '$path' --groups '$PVE_GROUP' --roles $role --propagate 1"
+  else
+    echo "pveum user token add $uid $tid --privsep 1     # copy the 'value' (shown only once)"
+    echo "pveum acl modify '$path' --tokens '$uid!$tid' --roles $role --propagate 1"
+  fi
+  echo "# The token to paste in AIOC has this form:  $uid!$tid=<value>"
+  echo "# Revoke later:  pveum user token remove $uid $tid   (user: pveum user delete $uid$([[ $PVE_REALM == pam ]] && echo "; Linux account: userdel -r ${uid%@*}"))"
+}
+do_pvecmds() { load; pve_cmds_text; }
+tls_fallback() {  # could not verify the Proxmox certificate automatically
+  local c f fp=""
+  c=$(menu "Could not verify the Proxmox certificate automatically. What now?" file \
+    file     "Copy pve-root-ca.pem from Proxmox to this CT and give me its path (secure)" \
+    insecure "Do not verify the certificate (home LAN only; less secure)" \
+    abort    "Abort the installation")
+  case $c in
+    file)
+      msg "On the Proxmox host the CA is /etc/pve/pve-root-ca.pem.\n\nCopy it to this CT, e.g. from the Proxmox shell:\n\n  scp /etc/pve/pve-root-ca.pem root@<CT-IP>:/root/\n\nThen give its path in the next box."
+      f=$(inp "Path of the CA file inside this CT:" /root/pve-root-ca.pem)
+      if [[ -s $f ]]; then fp=$(openssl x509 -in "$f" -noout -fingerprint -sha256 2>/dev/null || true); fi
+      [[ -n $fp ]] || die "Not a valid certificate file: $f"
+      install -m 0644 -o root -g pvebridge "$f" "$CONF_DIR/pve-ca.pem"; PVE_INSECURE=0; save;;
+    insecure) rm -f "$CONF_DIR/pve-ca.pem"; PVE_INSECURE=1; save
+      msg "Certificate verification is OFF for the Proxmox API. Anyone able to impersonate your Proxmox on the LAN could capture the token. Fine for a home LAN; re-enable it later with: aioc reconfigure";;
+    *) cancel;;
+  esac
+}
+get_token() {
+  [[ $PVE_LEVEL != none ]] || { TOKEN=""; PASSW=""; return 0; }
+  if [[ $PVE_AUTH == password && $PVE_AUTO != 1 ]]; then
+    TOKEN=""; local tries=0
+    while (( tries++ < 3 )); do
+      PASSW=$(pass "Password of Proxmox user $PVE_USER (stored only in the CT, readable by the pvebridge user). Empty = keep current:")
+      if [[ -z $PASSW && -f $CONF_DIR/bridge.env ]]; then PASSW=$(. "$CONF_DIR/bridge.env"; echo "${PVE_PASS:-}"); fi
+      [[ -n $PASSW ]] || break
+      if pve_check_login "$PVE_USER" "$PASSW"; then log "Login OK for $PVE_USER."; return 0; fi
+      yn "Login failed (see above). Try again?" y || break
+    done
+    yn "No working login.\n\nContinue WITHOUT Proxmox access? (Add it later with: aioc reconfigure)" y || die "Missing Proxmox login"
+    PVE_LEVEL=none; PASSW=""; save; return 0
+  fi
+  if [[ $PVE_AUTO == 1 ]]; then
+    if pve_autoprovision; then PVE_AUTO=0; return 0; fi
+    yn "Automatic creation failed (see above). Paste a token manually instead?" y || die "No token"
+  fi
+  if ! grep -q "^PVE_TOKEN='.\+'" "$CONF_DIR/bridge.env" 2>/dev/null; then
+    echo; echo "════ Create the restricted Proxmox user for Claude ════"; pve_cmds_text; echo
+    read -rp "Run the commands above in Proxmox, copy the token value, then press Enter here… " _ </dev/tty || true
+  fi
+  TOKEN=$(pass "Proxmox token, format user@pve!id=secret (see 'aioc pve-cmds'). Empty = keep current:")
+  if [[ -z $TOKEN && -f $CONF_DIR/bridge.env ]]; then TOKEN=$(. "$CONF_DIR/bridge.env"; echo "${PVE_TOKEN:-}"); fi
+  if [[ -z $TOKEN ]]; then
+    yn "No token entered.\n\nContinue WITHOUT Proxmox access? (Add it later with: aioc reconfigure)" y || die "Missing token"
+    PVE_LEVEL=none; save
+  fi
+}
+fetch_ca() {
+  [[ $PVE_LEVEL != none && $PVE_INSECURE != 1 ]] || return 0
+  local h=${PVE_HOSTS%% *} fp
+  if [[ ! -s $CONF_DIR/pve-ca.pem ]] || yn "Download the Proxmox CA again from $h?" n; then
+    if ! curl -skf --max-time 10 "https://$h:8006/pve-root-ca.pem" -o "$T/ca.pem"; then
+      warn "Could not download the certificate from https://$h:8006 (wrong IP, or this CT cannot reach it)."; tls_fallback; return 0
+    fi
+    fp=$(openssl x509 -in "$T/ca.pem" -noout -fingerprint -sha256 2>/dev/null || true)
+    if [[ -z $fp ]]; then warn "https://$h:8006 did not return a valid certificate (it must be the Proxmox host, not this CT)."; tls_fallback; return 0; fi
+    yn "Trust your Proxmox server?\n\nAIOC downloaded the certificate of https://$h:8006 so it can talk to Proxmox securely. Nothing has been created yet.\n\n$fp\n\n(Optional check: Proxmox web UI > Datacenter > your node > Certificates.)\n\nIf this is your own Proxmox, choose Yes." y || die "Certificate rejected"
+    install -m 0644 -o root -g pvebridge "$T/ca.pem" "$CONF_DIR/pve-ca.pem"
+  fi
+}
+
+# ───────────── In-container components ─────────────
+provision() {
+  log "Installing packages and Claude Code (1-3 min)…"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  local pk="curl ca-certificates git jq sudo procps iputils-ping openssh-client less openssl nano"
+  (( SEC_NETTOOLS )) && pk+=" nmap dnsutils netcat-openbsd traceroute"
+  (( SEC_UPDATES ))  && pk+=" unattended-upgrades"
+  # shellcheck disable=SC2086
+  apt-get install -y --no-install-recommends $pk
+  id claude    &>/dev/null || useradd -m -s /bin/bash claude
+  id pvebridge &>/dev/null || useradd -r -m -d /var/lib/pvebridge -s /usr/sbin/nologin pvebridge
+  install -d -m 0750 -o root -g pvebridge "$CONF_DIR"
+  install -d -m 0750 -o pvebridge -g claude /var/log/aioc
+  install -d -m 0700 -o claude -g claude /etc/claude
+  install -d -o claude -g claude /home/claude/work /var/lib/aioc/work
+  mkdir -p /usr/local/lib/aioc /etc/claude-code
+  echo 'claude ALL=(pvebridge) NOPASSWD: /usr/local/lib/aioc/pve-api-real' >/etc/sudoers.d/aioc
+  chmod 440 /etc/sudoers.d/aioc
+  [[ -x /home/claude/.local/bin/claude ]] || su - claude -c 'curl -fsSL https://claude.ai/install.sh | bash'
+  grep -q '.local/bin' /home/claude/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >>/home/claude/.bashrc
+  ln -sf /home/claude/.local/bin/claude /usr/local/bin/claude
+  su - claude -c 'claude --version'
+}
+
+apply_sudo() {
+  if [[ $ENV_MODE == full && $LOCKDOWN != 1 ]]; then
+    echo 'claude ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/claude-full; chmod 440 /etc/sudoers.d/claude-full
+  else
+    rm -f /etc/sudoers.d/claude-full
+  fi
+}
+
+write_memory() {
+  (( SEC_MEMORY )) || return 0
+  install -d -o claude -g claude /home/claude/memory
+  if [[ ! -f /home/claude/memory/INSTRUCTIONS.md ]]; then
+    cat >/home/claude/memory/INSTRUCTIONS.md <<'EOF'
+# User instructions (editable by the user)
+Claude loads this file at the start of every session. Only the user changes it; if asked to modify it, do so and confirm.
+
+## Default rules
+- Reply in the language the user writes in; be brief and technical, no greetings or recaps.
+- When editing files change only what is necessary and summarize the change in 1-2 lines or as a diff.
+- Before destructive or state-changing actions (delete, power off, restore, change network/services), explain what you will do and its impact, and wait for confirmation.
+- If something is not allowed by the environment (firewall, permissions), say so and propose alternatives; never try to bypass the limits.
+
+## Memory
+- At the start of a session, read /home/claude/memory/MEMORY.md.
+- After a relevant task, update MEMORY.md with: what was done, where things live, decisions and pending items. Keep it concise (summarize and prune old entries).
+- Never store passwords, tokens or keys in memory.
+- Changing INSTRUCTIONS.md requires an explicit request from the user.
+
+## User notes
+(add anything you want Claude to always know)
+EOF
+  fi
+  if [[ ! -f /home/claude/memory/MEMORY.md ]]; then
+    printf '# Claude memory (maintained by Claude)
+
+## Environment
+- Bridge container created on %s.
+
+## Work done
+
+## Pending
+' "$(date +%F)" >/home/claude/memory/MEMORY.md
+  fi
+  chown claude:claude /home/claude/memory/*.md; chmod 664 /home/claude/memory/*.md
+}
+
+write_scripts() {
+  cat >/usr/local/lib/aioc/pve-api-real <<'EOS'
+#!/usr/bin/env bash
+# Runs as user 'pvebridge' (Claude cannot read the token). Usage: pve-api GET|POST|PUT|DELETE /path [key=value ...] [@IP]
+set -Eeuo pipefail
+. /etc/aioc/bridge.env
+m=${1:-}; p=${2:-}
+# also audit rejected calls (method and path only, never parameters)
+trap 'rc=$?; if (( rc==2 || rc==3 || rc==4 )) && [[ ${AUDIT:-1} == 1 ]]; then printf "%s\tDENIED(%s)\t%s\t%s\n" "$(date -Is)" "$rc" "${m:-?}" "${p:-?}" >>/var/log/aioc/audit.log 2>/dev/null || true; fi' EXIT
+[[ -n $m && -n $p ]] || { echo "usage: pve-api GET|POST|PUT|DELETE /path [key=value ...] [@node-IP]" >&2; exit 2; }
+shift 2; m=${m^^}
+host=${PVE_HOSTS%% *}
+if (( $# )); then last=${!#}; if [[ $last == @* ]]; then host=${last#@}; set -- "${@:1:$#-1}"; fi; fi
+[[ $PVE_LEVEL != none ]] || { echo "no Proxmox access configured (level none)" >&2; exit 3; }
+[[ " $PVE_HOSTS " == *" $host "* ]] || { echo "node not allowed: $host" >&2; exit 3; }
+if [[ -r /etc/aioc/hosts.d/$host.env ]]; then . "/etc/aioc/hosts.d/$host.env"; fi   # other Proxmox hosts: their own token and CA
+[[ $m =~ ^(GET|POST|PUT|DELETE)$ ]] || { echo "invalid method" >&2; exit 2; }
+[[ $p =~ ^/[A-Za-z0-9/_.:@-]*$ && $p != *..* ]] || { echo "invalid path" >&2; exit 2; }
+if [[ $m != GET ]]; then
+  [[ $PVE_LEVEL != readonly ]] || { echo "denied: readonly level" >&2; exit 3; }
+  [[ $m != DELETE || $PVE_LEVEL == admin ]] || { echo "denied: DELETE requires admin level" >&2; exit 3; }
+  if [[ $p =~ ^/access|/(vncshell|termproxy|spiceshell|vncwebsocket|execute|startall|stopall)(/|$) ]]; then
+    echo "denied: blocked path" >&2; exit 3
+  fi
+fi
+if [[ ${PVE_INSECURE:-0} == 1 ]]; then TLS=(-k); else TLS=(--cacert "$PVE_CA"); fi
+args=(); for kv in "$@"; do [[ $kv == *=* ]] || { echo "invalid parameter: $kv" >&2; exit 2; }; args+=(--data-urlencode "$kv"); done
+G=(); [[ $m == GET ]] && G=(-G)
+if [[ ${AUDIT:-1} == 1 ]]; then
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$host" "$m" "$p" "$(printf '%s ' "${@%%=*}")" >>/var/log/aioc/audit.log
+fi
+if [[ ${PVE_AUTH:-token} == password ]]; then
+  esc() { local x=${1//\\/\\\\}; printf '%s' "${x//\"/\\\"}"; }
+  r=$(printf 'data-urlencode = "username=%s"\ndata-urlencode = "password=%s"\n' "$(esc "$PVE_USER")" "$(esc "$PVE_PASS")" \
+      | curl -sS "${TLS[@]}" --max-time 20 -K - "https://$host:8006/api2/json/access/ticket" || true)
+  tk=$(jq -r '.data.ticket // empty' <<<"$r" 2>/dev/null || true); cs=$(jq -r '.data.CSRFPreventionToken // empty' <<<"$r" 2>/dev/null || true)
+  [[ -n $tk && -n $cs ]] || { echo "Proxmox login failed for the configured user" >&2; exit 4; }
+  hdr=$(printf 'header = "Cookie: PVEAuthCookie=%s"' "$tk")
+  if [[ $m != GET ]]; then hdr+=$'\n'$(printf 'header = "CSRFPreventionToken: %s"' "$cs"); fi
+else
+  hdr=$(printf 'header = "Authorization: PVEAPIToken=%s"' "$PVE_TOKEN")
+fi
+printf '%s\n' "$hdr" |
+  curl -sS -K - "${G[@]}" --max-time 120 "${TLS[@]}" -X "$m" "${args[@]}" \
+       -w '\n[HTTP %{http_code}]\n' "https://$host:8006/api2/json$p"
+EOS
+  cat >/usr/local/bin/pve-api <<'EOS'
+#!/bin/sh
+exec sudo -n -u pvebridge /usr/local/lib/aioc/pve-api-real "$@"
+EOS
+  cat >/usr/local/lib/aioc/gen-settings.sh <<'EOS'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+. /etc/aioc/bridge.env
+arr() { if (( $# )); then printf '%s\n' "$@" | jq -R . | jq -s .; else echo '[]'; fi; }
+allow=('Bash(ls:*)' 'Bash(pwd)' 'Bash(whoami)' 'Bash(ip:*)' 'Bash(ss:*)' 'Bash(df:*)' 'Bash(free:*)' 'Bash(uptime)' 'Bash(ping -c:*)')
+ask=(); deny=('Read(//etc/claude/**)')
+if [[ $ENV_MODE == full ]]; then
+  allow+=('Bash' 'WebFetch' 'WebSearch')   # deny and ask (pve-api) take precedence over allow
+else
+  deny+=('Bash(sudo:*)' 'Bash(su:*)' 'Bash(nc:*)' 'Bash(ncat:*)' 'Bash(nmap:*)' 'Bash(telnet:*)' 'Bash(ftp:*)')
+  # SANDBOX: local work is free; anything that can reach the network asks first (guard rail; the real wall is the CT firewall)
+  allow+=('Bash')
+  ask+=('Bash(curl:*)' 'Bash(wget:*)' 'Bash(apt:*)' 'Bash(apt-get:*)' 'Bash(dpkg:*)' 'Bash(pip:*)' 'Bash(pip3:*)' 'Bash(pipx:*)' 'Bash(npm:*)' 'Bash(npx:*)' 'Bash(yarn:*)' 'Bash(pnpm:*)' 'Bash(git clone:*)' 'Bash(git fetch:*)' 'Bash(git pull:*)' 'Bash(git push:*)' 'Bash(go get:*)' 'Bash(cargo:*)' 'Bash(gem:*)' 'WebFetch' 'WebSearch')
+fi
+case $PVE_LEVEL in
+  none)     deny+=('Bash(pve-api:*)');;
+  readonly) allow+=('Bash(pve-api GET:*)'); deny+=('Bash(pve-api POST:*)' 'Bash(pve-api PUT:*)' 'Bash(pve-api DELETE:*)');;
+  operator) allow+=('Bash(pve-api GET:*)'); ask+=('Bash(pve-api POST:*)' 'Bash(pve-api PUT:*)'); deny+=('Bash(pve-api DELETE:*)');;
+  admin)    allow+=('Bash(pve-api GET:*)'); ask+=('Bash(pve-api POST:*)' 'Bash(pve-api PUT:*)' 'Bash(pve-api DELETE:*)');;
+esac
+if [[ $SSH_KEYS == yes ]]; then deny+=('Read(~/.ssh/**)'); elif [[ $ENV_MODE != full ]]; then deny+=('Bash(ssh:*)' 'Bash(scp:*)' 'Bash(sftp:*)'); fi
+mode=default; [[ $ASK == 1 && $ENV_MODE != sandbox ]] || mode=acceptEdits   # sandbox: edits in the workspace are free, network asks
+mkdir -p /etc/claude-code
+jq -n --argjson allow "$(arr "${allow[@]}")" --argjson ask "$(arr "${ask[@]}")" --argjson deny "$(arr "${deny[@]}")" \
+      --arg mode "$mode" --argjson nobypass "$NOBYPASS" --argjson lock "$LOCKRULES" '
+  {permissions:{allow:$allow,ask:$ask,deny:$deny,defaultMode:$mode}}
+  * (if $nobypass==1 then {permissions:{disableBypassPermissionsMode:"disable"}} else {} end)
+  * (if $lock==1 then {allowManagedPermissionRulesOnly:true} else {} end)' >/etc/claude-code/managed-settings.json
+chmod 644 /etc/claude-code/managed-settings.json
+cat >/etc/claude-code/CLAUDE.md <<EOF
+# Environment: bridge container (aioc)
+- Environment: **$ENV_MODE** (sandbox = isolated with confirmations; full = free inside the CT). Proxmox access: **$PVE_LEVEL**. API nodes: ${PVE_HOSTS:--}.
+- For Proxmox use ONLY \`pve-api METHOD /path [key=value ...] [@IP]\` (e.g. \`pve-api GET /nodes\`).
+- Reachable network is limited by the container's Proxmox firewall: do not try to bypass or tunnel around it.
+- Before any state-changing action (POST/PUT/DELETE, power off, delete, restore), explain the impact and take a snapshot/backup when appropriate.
+- Never store or print credentials. pve-api calls are audited.
+EOF
+if [[ ${MEMORY:-1} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
+
+# User instructions and memory
+@/home/claude/memory/INSTRUCTIONS.md
+Also read /home/claude/memory/MEMORY.md at the start and update it after relevant tasks (as described in INSTRUCTIONS.md).
+EOF
+fi
+chmod 644 /etc/claude-code/CLAUDE.md
+EOS
+  chmod 755 /usr/local/lib/aioc/pve-api-real /usr/local/lib/aioc/gen-settings.sh /usr/local/bin/pve-api
+}
+
+write_env() {
+  ( umask 077; cat >"$CONF_DIR/bridge.env" <<EOF
+ENV_MODE=$ENV_MODE
+PVE_LEVEL=$PVE_LEVEL
+MEMORY=$SEC_MEMORY
+NETMODE=external
+ALLOW_HOSTS=""
+PVE_HOSTS="$(echo $PVE_HOSTS $PVE_EXTRA)"
+PVE_PATH=$PVE_PATH
+PVE_TOKEN='${TOKEN:-}'
+PVE_AUTH=$PVE_AUTH
+PVE_USER=$(printf '%q' "$PVE_USER")
+PVE_PASS=$(printf '%q' "${PASSW:-}")
+PVE_CA=$CONF_DIR/pve-ca.pem
+PVE_INSECURE=$PVE_INSECURE
+AUDIT=$SEC_AUDIT
+ASK=$SEC_ASK
+NOBYPASS=$([[ $BYPASS == 1 ]] && echo 0 || echo "$SEC_NOBYPASS")
+LOCKRULES=$SEC_LOCKRULES
+SSH_KEYS=$SSH_KEYS
+EOF
+  )
+  chgrp pvebridge "$CONF_DIR"; chmod 750 "$CONF_DIR"   # pvebridge must traverse the directory
+  chown pvebridge:pvebridge "$CONF_DIR/bridge.env"; chmod 600 "$CONF_DIR/bridge.env"
+  if [[ -x /home/claude/.local/bin/claude ]]; then ln -sf /home/claude/.local/bin/claude /usr/local/bin/claude; fi   # in PATH for the session's Bash tool
+  /usr/local/lib/aioc/gen-settings.sh
+}
+
+write_unit() {
+  local ex
+  case $LINK_MODE in
+    remote) ex="/home/claude/.local/bin/claude remote-control --name $(hostname) --capacity 2"
+            if [[ $BYPASS == 1 ]]; then ex+=" --permission-mode bypassPermissions"; elif (( SEC_ASK )); then ex+=" --permission-mode default"; fi;;
+    runner) ex="/home/claude/.local/bin/claude self-hosted-runner --environment-secret-file /etc/claude/environment-secret --base-dir /var/lib/aioc/work";;
+    manual) systemctl disable --now aioc >/dev/null 2>&1 || true; return 0;;
+  esac
+  cat >/etc/systemd/system/aioc.service <<EOF
+[Unit]
+Description=AIOC Claude Code ($LINK_MODE)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=claude
+Group=claude
+WorkingDirectory=/home/claude/work
+Environment=HOME=/home/claude
+ExecStart=$ex
+Restart=always
+RestartSec=15
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+}
+
+ensure_ct_key() { su - claude -c "mkdir -p ~/.ssh && chmod 700 ~/.ssh && { [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C 'aioc@$(hostname)' -f ~/.ssh/id_ed25519; }"; }
+ssh_remote_script() {  # ssh_remote_script NAME PUB SUDO -> script that creates the user, installs the key (and sudo)
+  cat <<EOF
+set -e
+n=$1
+new=0; id -u "\$n" >/dev/null 2>&1 || { new=1; useradd -m -s /bin/bash "\$n" 2>/dev/null || adduser -D -s /bin/sh "\$n" 2>/dev/null || adduser --disabled-password --gecos '' "\$n"; }
+h=\$(getent passwd "\$n" | cut -d: -f6); g=\$(id -gn "\$n")
+mkdir -p "\$h/.ssh"; chmod 700 "\$h/.ssh"
+line='no-agent-forwarding,no-port-forwarding,no-X11-forwarding $2'
+grep -qxF "\$line" "\$h/.ssh/authorized_keys" 2>/dev/null || echo "\$line" >>"\$h/.ssh/authorized_keys"
+chmod 600 "\$h/.ssh/authorized_keys"; chown -R "\$n:\$g" "\$h/.ssh"
+[ "\$new" = 1 ] && { usermod -p '*' "\$n" 2>/dev/null || true; }   # new account: no password login, but not locked for key login
+EOF
+  if [[ $3 == 1 ]]; then echo "echo \"\$n ALL=(ALL) NOPASSWD:ALL\" >/etc/sudoers.d/aioc-\$n; chmod 440 /etc/sudoers.d/aioc-\$n"; fi
+}
+ssh_admin() {  # ssh_admin ADMIN HOST PASSWORD   (script on stdin; runs as root, via sudo if ADMIN is not root)
+  local b64 cmd; b64=$(base64 -w0)
+  cmd="s=\$(echo $b64 | base64 -d); if [ \"\$(id -u)\" = 0 ]; then bash -c \"\$s\"; else sudo -S -p '' bash -c \"\$s\"; fi"
+  printf '%s\n' "$3" | SSHPASS=$3 sshpass -e ssh -o UserKnownHostsFile=/home/claude/.ssh/known_hosts -o StrictHostKeyChecking=yes -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no -o ConnectTimeout=10 "$1@$2" "$cmd"
+}
+ssh_remote_pve_script() {  # NAME GROUP ROLE TOKENID -> creates group/user/ACL/token on a Proxmox host, prints token JSON and the CA
+  local privs=""; case $3 in ClaudeOperator) privs=$PRIV_OP;; ClaudeAdmin) privs=$PRIV_AD;; esac
+  cat <<EOF
+set -e
+G='$2'; R='$3'; U='$1@pam'; T='$4'
+pveum group add "\$G" --comment 'AI administrators (AIOC)' >/dev/null 2>&1 || true
+pveum user add "\$U" --comment 'AIOC' >/dev/null 2>&1 || true
+pveum user modify "\$U" --groups "\$G" --append 1 >/dev/null 2>&1 || pveum user modify "\$U" --groups "\$G" >/dev/null 2>&1 || true
+$([[ -n $privs ]] && echo "pveum role add \"\$R\" --privs \"$privs\" >/dev/null 2>&1 || true")
+if ! pveum acl list --output-format json 2>/dev/null | grep -q "\"ugid\" *: *\"\$G\""; then pveum acl modify / --groups "\$G" --roles "\$R" --propagate 1; fi
+pveum user token remove "\$U" "\$T" >/dev/null 2>&1 || true
+echo ---TOKEN---
+pveum user token add "\$U" "\$T" --privsep 0 --output-format json
+echo ---CA---
+cat /etc/pve/pve-root-ca.pem
+EOF
+}
+ssh_proxmox_remote() {  # ssh_proxmox_remote ADMIN HOST PASSWORD NAME -> provisions the Proxmox at HOST, stores token+CA, adds it to the allowed nodes
+  local adm=$1 h=$2 apw=$3 name=$4 out tok full ca tid h2 role=${PVE_ROLE:-Administrator} grp=${PVE_GROUP:-AI-Administrators}
+  h2=$(hostname); tid="aioc-${h2,,}"
+  out=$(ssh_remote_pve_script "$name" "$grp" "$role" "$tid" | ssh_admin "$adm" "$h" "$apw" 2>"$T/pveerr") || { warn "Proxmox setup on $h failed: $(tail -n 1 "$T/pveerr" 2>/dev/null)"; return 1; }
+  tok=$(sed -n '/^---TOKEN---$/,/^---CA---$/p' <<<"$out" | sed '1d;$d')
+  full=$(jq -r '."full-tokenid" + "=" + .value' <<<"$tok" 2>/dev/null || true)
+  ca=$(sed -n '/^---CA---$/,$p' <<<"$out" | sed 1d)
+  [[ $full == *"!"*"="* && $ca == *"BEGIN CERTIFICATE"* ]] || { warn "Could not read the token/CA from the Proxmox at $h."; return 1; }
+  install -d -m 0750 -o root -g pvebridge "$CONF_DIR/hosts.d"
+  printf '%s\n' "$ca" >"$CONF_DIR/hosts.d/$h.pem"; chown root:pvebridge "$CONF_DIR/hosts.d/$h.pem"; chmod 644 "$CONF_DIR/hosts.d/$h.pem"
+  ( umask 077; printf 'PVE_TOKEN=%q\nPVE_CA=%q\nPVE_AUTH=token\nPVE_INSECURE=0\n' "$full" "$CONF_DIR/hosts.d/$h.pem" >"$CONF_DIR/hosts.d/$h.env" )
+  chown pvebridge:pvebridge "$CONF_DIR/hosts.d/$h.env"; chmod 600 "$CONF_DIR/hosts.d/$h.env"
+  [[ " $PVE_HOSTS $PVE_EXTRA " == *" $h "* ]] || PVE_EXTRA="${PVE_EXTRA:+$PVE_EXTRA }$h"
+  [[ $PVE_LEVEL != none ]] || PVE_LEVEL=admin
+  log "Proxmox at $h: user $name@pam, group $grp and token set up (pve-api can now reach it)."
+}
+setup_ssh() {
+  [[ $SSH_KEYS == yes ]] || { SSH_PW=(); SSH_ADM=(); SSH_APW=(); SSH_SUDO=(); return 0; }
+  local t h u keys fp pub adm isp newpve=0 res=() failed=0 err=$T/ssherr kh=/home/claude/.ssh/known_hosts
+  ensure_ct_key
+  su - claude -c "printf 'Host *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n' > ~/.ssh/config; touch ~/.ssh/known_hosts"
+  if (( ${#SSH_PW[@]} + ${#SSH_ADM[@]} )) && ! command -v sshpass >/dev/null; then apt-get install -y -qq sshpass >/dev/null || warn "Could not install sshpass: add the key by hand"; fi
+  pub=$(cat /home/claude/.ssh/id_ed25519.pub)
+  for t in $SSH_TARGETS; do
+    h=${t#*@}; u=${t%@*}
+    if ! su - claude -c "ssh-keygen -F '$h' >/dev/null 2>&1"; then    # pin the host key (all key types), confirm the fingerprint
+      keys=$(ssh-keyscan -T 6 "$h" 2>/dev/null | grep -v '^#' || true)
+      if [[ -z $keys ]]; then res+=("✗ $t: cannot read the SSH host key (is SSH running on $h, and does the firewall allow port 22 from this CT?)"); failed=1; continue; fi
+      fp=$(ssh-keygen -lf - <<<"$keys" 2>/dev/null || true)
+      if ! yn "Trust the SSH host key of $h?\n\n$fp\n\n(Compare on that machine with: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub, or just accept on your own LAN.)" y; then res+=("✗ $t: skipped (host key not trusted)"); failed=1; continue; fi
+      printf '%s\n' "$keys" >>"$kh"; chown claude:claude "$kh"
+    fi
+    if [[ -n ${SSH_ADM[$t]:-} ]]; then
+      adm=${SSH_ADM[$t]}
+      b64=$(ssh_remote_script "$u" "$pub" "${SSH_SUDO[$t]:-0}" | base64 -w0)
+      if ssh_remote_script "$u" "$pub" "${SSH_SUDO[$t]:-0}" | ssh_admin "$adm" "$h" "${SSH_APW[$t]}" >/dev/null 2>"$err"; then
+        log "User '$u' created on $h with this CT's key."
+        isp=$(echo 'command -v pveum >/dev/null 2>&1 && echo IS_PROXMOX' | ssh_admin "$adm" "$h" "${SSH_APW[$t]}" 2>/dev/null || true)
+        if [[ $isp == *IS_PROXMOX* ]]; then
+          log "$h is a Proxmox host: setting up user, group and API token there too."
+          if ssh_proxmox_remote "$adm" "$h" "${SSH_APW[$t]}" "$u"; then newpve=1; res+=("✓ $h: Proxmox user $u@pam / group ${PVE_GROUP:-AI-Administrators} / API token ready"); else res+=("✗ $h: Linux user created, but the Proxmox part failed (see warning above)"); failed=1; fi
+        fi
+      else res+=("✗ $t: could not create the user using $adm@$h: $(tail -n 1 "$err" 2>/dev/null)"); failed=1; continue; fi
+    elif [[ -n ${SSH_PW[$t]:-} ]]; then
+      if ! SSHPASS=${SSH_PW[$t]} HOME=/home/claude runuser -p -u claude -- sshpass -e ssh-copy-id -i /home/claude/.ssh/id_ed25519.pub -o StrictHostKeyChecking=yes -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no "$t" >/dev/null 2>"$err"; then
+        res+=("✗ $t: could not install the key: $(tail -n 1 "$err" 2>/dev/null)"); failed=1; continue
+      fi
+    fi
+    if su - claude -c "ssh -o BatchMode=yes -o ConnectTimeout=8 '$t' true" >/dev/null 2>&1; then res+=("✓ $t: key login works")
+    else res+=("✗ $t: key login does not work yet (add the public key below by hand)"); failed=1; fi
+  done
+  SSH_PW=(); SSH_ADM=(); SSH_APW=(); SSH_SUDO=()
+  if (( newpve )); then save; write_env; fi
+  echo; echo "── SSH targets ──"; printf '%s\n' "${res[@]}"
+  echo; echo "Public key of this CT (to add by hand where needed):"; cat /home/claude/.ssh/id_ed25519.pub
+  echo "Recommended authorized_keys prefix: no-agent-forwarding,no-port-forwarding,no-X11-forwarding (CT IP changes with DHCP, so 'from=' is optional)"
+  if (( failed )); then read -rp "Some targets failed (see above). Press Enter to continue… " _ </dev/tty || true; fi
+}
+apply_all() {
+  fetch_ca; get_token
+  write_scripts; write_env; apply_sudo; write_memory; write_unit; setup_ssh
+  if [[ $LINK_MODE != manual && $(systemctl is-enabled aioc 2>/dev/null || true) == enabled ]]; then systemctl restart aioc; fi
+}
+
+# ───────────── Actions ─────────────
+sec_full() {
+  ENV_MODE=full; SEC_ASK=0; LINK_MODE=remote; PVE_LEVEL=none; SSH_KEYS=no; SSH_TARGETS=""; PVE_EXTRA=""
+  msg "FULL mode: Claude gets passwordless sudo in this CT and can install, download and connect to anything the CT's firewall allows.\n\nTake a Proxmox snapshot of this CT first. Next: (1) Proxmox of this CT, (2) other machines over SSH, (3) link your Claude account."
+  if yn "1/3 PROXMOX\n\nLet Claude manage the Proxmox host that runs this CT?\n\nYou type a Proxmox admin login ONCE (e.g. root@pam). AIOC then creates the user for Claude, the group AI-Administrators (if missing, with the permissions you choose) and an API token, and installs an SSH key. After that root is never used again. Permissions live on the group: narrow them any time in the Proxmox UI." y; then
+    PVE_HOSTS=$(inp "IP of the Proxmox host that runs this CT:" "$PVE_HOSTS")
+    pve_guided_cfg
+  fi
+  if yn "2/3 OTHER MACHINES (SSH)\n\nAdd machines Claude should control over SSH?\n\nFor each one you give its IP and an ADMIN account + password (used once, never stored). AIOC creates a user for Claude there with this CT's key. If the machine is a Proxmox it also creates the user, the group AI-Administrators and a token there, so Claude works on it like on the local one." y; then
+    SSH_KEYS=yes; sec_ssh
+  fi
+}
+provider_name() { case $AI_PROVIDER in claude) echo "Anthropic Claude (Claude Code)";; *) echo "$AI_PROVIDER";; esac; }
+choose_provider() {
+  local p
+  while :; do
+    p=$(menu "Which AI will run this Operations Center?" "${AI_PROVIDER:-claude}" \
+      claude "Anthropic Claude: Claude Code + Remote Control (claude.ai/code)" \
+      gemini "Google Gemini: Gemini CLI                       (coming soon)" \
+      openai "OpenAI: Codex CLI                               (coming soon)" \
+      local  "Local model: Ollama / LM Studio on your LAN     (coming soon)")
+    [[ $p == claude ]] && { AI_PROVIDER=claude; return; }
+    msg "$p support is coming soon.\n\nFor now AIOC runs with Anthropic Claude. Pick Claude to continue."
+  done
+}
+do_install() {
+  preflight; load
+  [[ ! -f $CONF ]] || die "Already installed. Use: aioc reconfigure | uninstall"
+  choose_provider
+  msg "AIOC sets up $(provider_name) inside this container.\n\nThe allowed network is managed by you (Proxmox firewall/VLAN). If you pick Proxmox access, the installer can create the API user and token for you (it asks for an admin login once, never stored).\n\nYou can change everything later with: aioc reconfigure"
+  local mode
+  mode=$(menu "Choose the mode for this container:" sandbox \
+    sandbox "SANDBOX: Claude works only inside this CT. No Proxmox, no access to your machines. Internet only to download tools, and only when you approve each one." \
+    full    "FULL: everything allowed. Claude installs, connects and manages Proxmox and other machines over SSH (you choose which; admin logins are typed once and never stored).")
+  case $mode in
+    sandbox) ENV_MODE=sandbox; SEC_ASK=1; PVE_LEVEL=none; SSH_KEYS=no; SSH_TARGETS=""; PVE_EXTRA=""; LINK_MODE=remote
+             msg "SANDBOX: Claude can work freely inside this CT, but its permissions ask you before anything that can reach the network (downloads, package installs, web) and it has no sudo, no SSH and no Proxmox.\n\nThese are guard rails inside the CT. The real wall is the Proxmox firewall on this CT: see docs/INSTALL.md section 6 to cut it off from your LAN.";;
+    full)    sec_full;;
+  esac
+  yn "Summary:\n\n$(summary)\n\nInstall?" y || cancel
+  save; provision; apply_all
+  if [[ $LINK_MODE != manual ]] && yn "Link your Claude account now?" y; then do_link; fi
+  echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | bypass on|off | update | uninstall"
+}
+
+do_service() {  # start | stop | restart | logs
+  need_installed
+  [[ $LOCKDOWN != 1 || $1 == stop || $1 == logs ]] || die "Lockdown is active: run 'aioc unlock' first"
+  [[ $LINK_MODE != manual || $1 == logs ]] || die "Linking mode is 'manual': start Claude yourself (no service)"
+  case $1 in
+    start)   systemctl enable --now aioc; sleep 2; systemctl is-active aioc >/dev/null && log "Started: the session should appear in claude.ai/code in a few seconds." || { warn "It did not stay up. Log: aioc logs (if it asks to log in: aioc link)"; exit 1; };;
+    stop)    systemctl disable --now aioc; log "Stopped and disabled (it will not start on boot). Start it again with: aioc start";;
+    restart) systemctl restart aioc; sleep 2; systemctl is-active aioc >/dev/null && log "Restarted." || { warn "It did not stay up. Log: aioc logs"; exit 1; };;
+    logs)    journalctl -u aioc -n 60 --no-pager;;
+  esac
+}
+do_link() {
+  need_installed; preflight
+  case $LINK_MODE in
+    remote)
+      echo "1/3 Log in (choose claude.ai):"
+      runuser -u claude -- bash -lc 'cd ~/work && claude auth login'
+      systemctl enable aioc >/dev/null 2>&1 || true   # autostart symlink first: it must exist even if this script is interrupted
+      echo; echo "2/3 Accept the prompts. Once it says 'Connected' this step closes by itself (or press Ctrl+C once)."
+      trap 'echo' INT   # Ctrl+C stops claude below, but not this script (children still get the signal)
+      local rc_cmd="cd ~/work && claude remote-control --name $(hostname)" rc_log w=""; rc_log=$(mktemp /tmp/aioc-rc.XXXXXX); chown claude "$rc_log"
+      if command -v script >/dev/null 2>&1; then
+        # once the session says "Connected", stop this setup session automatically (the service takes over)
+        ( for _ in $(seq 600); do
+            if grep -aq 'Connected' "$rc_log" 2>/dev/null; then sleep 4; pkill -INT -f "claude remote-control --name" || true; break; fi
+            sleep 1
+          done ) & w=$!
+        runuser -u claude -- script -qefc "bash -lc '$rc_cmd'" "$rc_log" || true
+        kill "$w" 2>/dev/null || true; rm -f "$rc_log"
+      else
+        runuser -u claude -- bash -lc "$rc_cmd" || true
+      fi
+      trap - INT
+      echo; echo "3/3 Starting the service…"; systemctl enable --now aioc;;
+    runner)
+      local s; s=$(pass "Paste the environment key (Admin settings > Cloud environments > Self-hosted):")
+      ( umask 077; printf '%s' "$s" >/etc/claude/environment-secret ); chown claude:claude /etc/claude/environment-secret
+      systemctl enable --now aioc;;
+    manual) msg "Manual mode: run 'su - claude' then 'claude auth login && claude'."; return 0;;
+  esac
+  sleep 6; systemctl is-active aioc || true; journalctl -u aioc -n 15 --no-pager || true
+  echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)')"
+  echo; echo "Open claude.ai/code or the app and look for the session '$(hostname)'."
+}
+do_relink() {
+  need_installed; preflight
+  yn "This logs out the current Claude session and links again. Continue?" y || cancel
+  systemctl stop aioc >/dev/null 2>&1 || true
+  runuser -u claude -- bash -lc 'claude auth logout' || true
+  rm -f /etc/claude/environment-secret
+  do_link
+}
+# ───────────── Proxmox auto-provision (admin login used once, never stored) ─────────────
+pve_uid()  { local n=${PVE_NAME:-claude-$(hostname)}; [[ $PVE_REALM == pam ]] && n=${n,,}; echo "$n@$PVE_REALM"; }
+pve_tid()  { local h; h=$(hostname); if (( PVE_GUIDED )); then echo "aioc-${h,,}"; else echo bridge; fi; }   # one token per CT when the user is shared
+pve_role() { [[ -z $PVE_ROLE ]] || { echo "$PVE_ROLE"; return; }; case $PVE_LEVEL in readonly) echo PVEAuditor;; operator) echo ClaudeOperator;; admin) echo ClaudeAdmin;; esac; }
+cfg_esc()  { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+pve_call() {  # pve_call METHOD PATH [curl args]
+  local m=$1 p=$2; shift 2
+  curl -s --max-time 20 "${PVE_TLS[@]}" -X "$m" -H "Cookie: PVEAuthCookie=$PVE_TICKET" -H "CSRFPreventionToken: $PVE_CSRF" "$@" "https://$PVE_H:8006/api2/json$p"
+}
+pve_tls_init() {
+  PVE_H=${PVE_HOSTS%% *}; PVE_CA=$CONF_DIR/pve-ca.pem
+  if [[ $PVE_INSECURE == 1 ]]; then PVE_TLS=(-k); else PVE_TLS=(--cacert "$PVE_CA"); [[ -s $PVE_CA ]] || { warn "Proxmox CA not available"; return 1; }; fi
+}
+pve_ticket() {  # pve_ticket USER PASSWORD -> sets PVE_TICKET/PVE_CSRF
+  local r
+  r=$(printf 'data-urlencode = "username=%s"\ndata-urlencode = "password=%s"\n' "$(cfg_esc "$1")" "$(cfg_esc "$2")" \
+      | curl -s --max-time 15 "${PVE_TLS[@]}" -K - "https://$PVE_H:8006/api2/json/access/ticket" || true)
+  if [[ $(jq -r '.data.NeedTFA // empty' <<<"$r" 2>/dev/null || true) == 1 ]]; then warn "That account uses two-factor auth, which is not supported. Use an account without 2FA."; return 1; fi
+  PVE_TICKET=$(jq -r '.data.ticket // empty' <<<"$r" 2>/dev/null || true)
+  PVE_CSRF=$(jq -r '.data.CSRFPreventionToken // empty' <<<"$r" 2>/dev/null || true)
+  [[ -n $PVE_TICKET && -n $PVE_CSRF ]] || { warn "Login to $PVE_H failed (wrong user/password, or this CT cannot reach $PVE_H:8006)."; return 1; }
+}
+pve_check_login() { pve_tls_init && pve_ticket "$1" "$2" && { PVE_TICKET=""; PVE_CSRF=""; }; }
+pve_login() {  # pve_login ["prompt text"]
+  local u p
+  pve_tls_init || return 1
+  u=$(inp "${1:-Enter a Proxmox ADMIN user (used once; the password is NOT stored):}" "root@pam")
+  p=$(pass "Password for $u:")
+  PVE_ADMIN_U=$u; PVE_ADMIN_P=$p
+  pve_ticket "$u" "$p"; local rc=$?
+  p=""; return $rc
+}
+pve_clear() { PVE_ADMIN_U=""; PVE_ADMIN_P=""; PVE_TICKET=""; PVE_CSRF=""; }
+pve_ssh_root() {  # run a command on the Proxmox host as root, with the admin password kept in memory; stdin is forwarded
+  local kh=$T/kh_pve
+  SSHPASS=$PVE_ADMIN_P sshpass -e ssh -o UserKnownHostsFile="$kh" -o StrictHostKeyChecking=yes -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=8 "root@$PVE_H" "$@"
+}
+pve_install_key() {  # install this CT's public key on the Proxmox host account, and pin the host key for claude
+  local name=$1 kh=$2 pub
+  ensure_ct_key
+  pub=$(cat /home/claude/.ssh/id_ed25519.pub)
+  [[ $pub =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+\ [A-Za-z0-9@._-]+$ ]] || return 1
+  pve_ssh_root 'bash -s' >/dev/null 2>"$T/pamerr" <<EOF || return 1
+h=\$(getent passwd $name | cut -d: -f6); install -d -m 700 -o $name -g $name "\$h/.ssh"
+line='no-agent-forwarding,no-port-forwarding,no-X11-forwarding $pub'
+grep -qxF "\$line" "\$h/.ssh/authorized_keys" 2>/dev/null || echo "\$line" >>"\$h/.ssh/authorized_keys"
+chown $name:$name "\$h/.ssh/authorized_keys"; chmod 600 "\$h/.ssh/authorized_keys"
+EOF
+  cat "$kh" >>/home/claude/.ssh/known_hosts; chown claude:claude /home/claude/.ssh/known_hosts
+  SSH_KEYS=yes; [[ " $SSH_TARGETS " == *" $name@$PVE_H "* ]] || SSH_TARGETS="${SSH_TARGETS:+$SSH_TARGETS }$name@$PVE_H"
+  log "SSH key installed for $name@$PVE_H (the target is added to this CT's SSH targets)."
+}
+pve_pam_ensure() {  # create/update the Linux account behind a @pam user, on the Proxmox host
+  local name=${1%@*} pw="" pw2="" fp kh=$T/kh_pve ok=0
+  [[ $name =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { warn "'$name' is not a valid Linux user name"; return 1; }
+  if yn "Set (or reset) a password for the Linux account '$name'?\n\nOnly needed to log into the Proxmox host over SSH as '$name' with a password. Not needed for the API token." n; then
+    pw=$(pass "Password for '$name':"); pw2=$(pass "Repeat the password:")
+    [[ $pw == "$pw2" ]] || { warn "Passwords differ: not changing it."; pw=""; }
+  fi
+  if [[ $PVE_ADMIN_U == root@pam ]]; then
+    command -v sshpass >/dev/null || apt-get install -y -qq sshpass >/dev/null 2>&1 || true
+    fp=$(ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null | ssh-keygen -lf - 2>/dev/null || true)
+    if [[ -n $fp ]] && command -v sshpass >/dev/null && yn "To create the Linux account AIOC will SSH to the Proxmox host as root (using the admin password you typed, not stored).\n\nTrust this host key?\n\n$fp" y; then
+      ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null >"$kh"
+      if pve_ssh_root "id -u $name >/dev/null 2>&1 || useradd -m -s /bin/bash $name" 2>"$T/pamerr"; then
+        ok=1
+        if [[ -n $pw ]]; then printf '%s:%s\n' "$name" "$pw" | pve_ssh_root chpasswd 2>"$T/pamerr" || { ok=0; }; fi
+      fi
+      (( ok )) && log "Linux account '$name' ready on $PVE_H." || warn "SSH to the Proxmox host failed: $(tail -n 1 "$T/pamerr" 2>/dev/null)"
+      if (( ok && PVE_GUIDED )); then pve_install_key "$name" "$kh" || warn "Could not install the SSH key; add it by hand (public key shown at the end)."; fi
+    fi
+  fi
+  pw=""; pw2=""
+  if (( ! ok )); then
+    echo; echo "════ Create the Linux account on the PROXMOX HOST shell ════"
+    echo "id -u $name >/dev/null 2>&1 || useradd -m -s /bin/bash $name"
+    [[ -z ${pw:-} ]] && echo "passwd $name        # optional: only for SSH password logins"
+    echo
+    read -rp "Run it on the Proxmox host (if it does not exist yet), then press Enter… " _ </dev/tty || true
+  fi
+}
+pve_ok() { jq -e 'has("errors") | not' >/dev/null 2>&1; }
+pve_autoprovision() {
+  local uid role priv r secret x tid ps=1 g=$PVE_GROUP
+  uid=$(pve_uid); role=$(pve_role); tid=$(pve_tid); (( PVE_GUIDED )) && ps=0
+  pve_login "AIOC will now create in Proxmox: user '$uid'$( (( PVE_GUIDED )) && echo ", group '$g'"), an API token and the role '$role' on '$PVE_PATH'.\n\nEnter a Proxmox ADMIN user to do it (e.g. root@pam). Used once; the password is NOT stored:" || return 1
+  if [[ $PVE_REALM == pam ]]; then pve_pam_ensure "$uid" || { pve_clear; return 1; }; fi
+  log "Creating Proxmox user $uid, role $role and token…"
+  pve_call POST /access/users --data-urlencode "userid=$uid" --data-urlencode "comment=AIOC CT $(hostname)" >/dev/null || true   # already exists is fine
+  case $role in ClaudeOperator) priv=$PRIV_OP;; ClaudeAdmin) priv=$PRIV_AD;; *) priv="";; esac
+  if [[ -n $priv ]]; then pve_call POST /access/roles --data-urlencode "roleid=$role" --data-urlencode "privs=$priv" >/dev/null || true; fi
+  if (( PVE_GUIDED )); then
+    pve_call POST /access/groups --data-urlencode "groupid=$g" --data-urlencode "comment=AI administrators (AIOC)" >/dev/null || true
+    r=$(pve_call PUT "/access/users/$uid" --data-urlencode "groups=$g" --data-urlencode append=1 || true)
+    pve_ok <<<"$r" || { r=$(pve_call PUT "/access/users/$uid" --data-urlencode "groups=$g" || true); pve_ok <<<"$r" || { warn "Could not add $uid to group $g: $r"; pve_clear; return 1; }; }
+    r=$(pve_call GET /access/acl || true)
+    if jq -e --arg g "$g" '[.data[]? | select(.type=="group" and .ugid==$g)] | length == 0' <<<"$r" >/dev/null 2>&1; then
+      r=$(pve_call PUT /access/acl --data-urlencode "path=$PVE_PATH" --data-urlencode "groups=$g" --data-urlencode "roles=$role" --data-urlencode propagate=1 || true)
+      pve_ok <<<"$r" || { warn "Could not set the group ACL: $r"; pve_clear; return 1; }
+      log "Group $g got role $role on $PVE_PATH."
+    else log "Group $g already has permissions: left untouched (edit them in Datacenter > Permissions)."; fi
+  fi
+  pve_call DELETE "/access/users/$uid/token/$tid" >/dev/null || true      # rotate: the secret is only shown once
+  r=$(pve_call POST "/access/users/$uid/token/$tid" --data-urlencode "privsep=$ps" || true)
+  secret=$(jq -r '.data.value // empty' <<<"$r" 2>/dev/null || true)
+  [[ -n $secret ]] || { warn "Could not create the token: $r"; pve_clear; return 1; }
+  if (( ! PVE_GUIDED )); then
+    for x in PVEAuditor ClaudeOperator ClaudeAdmin; do   # drop roles from a previous level
+      [[ $x == "$role" ]] || pve_call PUT /access/acl --data-urlencode "path=$PVE_PATH" --data-urlencode "tokens=$uid!$tid" --data-urlencode "roles=$x" --data-urlencode delete=1 >/dev/null || true
+    done
+    r=$(pve_call PUT /access/acl --data-urlencode "path=$PVE_PATH" --data-urlencode "tokens=$uid!$tid" --data-urlencode "roles=$role" --data-urlencode propagate=1 || true)
+    pve_ok <<<"$r" || { warn "Could not set the ACL on $PVE_PATH: $r"; pve_clear; return 1; }
+  fi
+  TOKEN="$uid!$tid=$secret"
+  pve_clear; save
+  log "Token created: $uid!$tid$( (( PVE_GUIDED )) && echo " (inherits group $g)" || echo " (role $role on $PVE_PATH)")."
+  (( ! PVE_GUIDED )) || log "From now on AIOC uses only this token: root is no longer needed. Fine-tune the permissions of group $g in Datacenter > Permissions."
+}
+pve_revoke() {
+  [[ ${PVE_LEVEL:-none} != none && ( -s $CONF_DIR/pve-ca.pem || $PVE_INSECURE == 1 ) ]] || { warn "No Proxmox access configured here; nothing to revoke in Proxmox."; return 0; }
+  [[ $PVE_AUTH != password ]] || { log "Proxmox login '$PVE_USER' was created by you: nothing deleted in Proxmox (remove it there if you no longer need it)."; return 0; }
+  local uid r tid n name; uid=$(pve_uid); tid=$(pve_tid); name=${uid%@*}
+  yn "Revoke in Proxmox: delete this CT's token '$uid!$tid' (and the user if it has no other tokens)?\n\nNeeds a Proxmox admin login; the password is not stored." y || return 0
+  pve_login || { warn "Not revoked. Remove it manually: pveum user token remove $uid $tid"; return 0; }
+  r=$(pve_call DELETE "/access/users/$uid/token/$tid" || true)
+  if pve_ok <<<"$r"; then log "Token $uid!$tid deleted."; else warn "Could not delete the token: $r"; fi
+  if [[ $PVE_REALM == pam && $PVE_ADMIN_U == root@pam ]] && command -v sshpass >/dev/null && ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null >"$T/kh_pve" && [[ -s $T/kh_pve ]]; then
+    pve_ssh_root "sed -i '/ aioc@$(hostname)\$/d' \$(getent passwd $name | cut -d: -f6)/.ssh/authorized_keys" 2>/dev/null && log "This CT's SSH key removed from $name@$PVE_H." || true
+  fi
+  r=$(pve_call GET "/access/users/$uid/token" || true)
+  n=$(jq -r '.data | length' <<<"$r" 2>/dev/null || echo 1)
+  if [[ $n == 0 ]]; then
+    if yn "No other tokens use '$uid'. Delete the Proxmox user too?\n\n(The group $PVE_GROUP and its permissions are kept.)" y; then
+      r=$(pve_call DELETE "/access/users/$uid" || true)
+      if pve_ok <<<"$r"; then log "Proxmox user $uid deleted."; else warn "Could not delete $uid: $r"; fi
+      if [[ $PVE_REALM == pam && $PVE_ADMIN_U == root@pam ]] && command -v sshpass >/dev/null && yn "Also delete the Linux account '$name' (and its home) on the Proxmox host?" n; then
+        pve_ssh_root "userdel -r $name" 2>/dev/null && log "Linux account deleted." || warn "Could not delete it: run on the host: userdel -r $name"
+      elif [[ $PVE_REALM == pam ]]; then warn "The Linux account remains on the Proxmox host: userdel -r $name"; fi
+    fi
+  else log "User $uid still has other tokens: kept."; fi
+  pve_clear
+}
+do_reconfigure() {
+  need_installed; preflight
+  local c
+  while :; do
+    c=$(menu "Reconfigure — environment: $ENV_MODE · Proxmox: $PVE_LEVEL · linking: $LINK_MODE" apply \
+      ai "AI provider: $(provider_name)" env "Environment: sandbox / full" pve "Proxmox access (and token)" ssh "SSH into your network" sec "Security options" \
+      link "Linking mode (other account: 'relink')" apply "APPLY and exit" quit "Exit without applying")
+    case $c in ai) choose_provider;; env) sec_env;; pve) sec_pve;; ssh) sec_ssh;; sec) sec_menu;; link) sec_link;; apply) break;; quit) exit 0;; esac
+  done
+  yn "This will be applied:\n\n$(summary)\n\nConfirm?" y || cancel
+  save; apply_all
+  log "Reconfigured. If you changed the linking mode, run: aioc link"
+}
+do_status() {
+  need_installed
+  echo "Bypass=$([[ $BYPASS == 1 ]] && echo ACTIVE || echo off) Environment=$ENV_MODE Proxmox=$PVE_LEVEL Linking=$LINK_MODE Lockdown=$LOCKDOWN · service: $(systemctl is-active aioc 2>/dev/null || true)"
+  echo -n "Internet (api.anthropic.com): "; curl -sS -m 6 -o /dev/null -w '%{http_code}\n' https://api.anthropic.com || echo FAILED
+  echo -n "Private-range probe 172.31.255.254:80 (should be blocked if your firewall restricts it): "
+  if timeout 4 bash -c '</dev/tcp/172.31.255.254/80' 2>/dev/null; then echo "reachable"; else echo "not reachable"; fi
+  if [[ $PVE_LEVEL != none ]]; then echo -n "Proxmox API: "; su - claude -c 'pve-api GET /version' | tail -n 2 | tr '\n' ' '; echo; fi
+  echo "Last API calls:"; tail -n 5 /var/log/aioc/audit.log 2>/dev/null || echo "(no records)"
+}
+do_lockdown() {
+  need_installed
+  systemctl stop aioc >/dev/null 2>&1 || true
+  if [[ -f $CONF_DIR/bridge.env ]]; then mv "$CONF_DIR/bridge.env" "$CONF_DIR/bridge.env.locked"; fi
+  ( umask 077; printf 'ENV_MODE=sandbox\nPVE_LEVEL=none\nMEMORY=0\nNETMODE=external\nALLOW_HOSTS=""\nPVE_HOSTS=""\nPVE_TOKEN=""\nPVE_PASS=""\nAUDIT=1\nASK=1\nNOBYPASS=1\nLOCKRULES=1\nSSH_KEYS=no\n' >"$CONF_DIR/bridge.env" )
+  chown pvebridge:pvebridge "$CONF_DIR/bridge.env"; /usr/local/lib/aioc/gen-settings.sh
+  BYPASS=0; systemctl stop claude-bypass-off.timer >/dev/null 2>&1 || true
+  LOCKDOWN=1; save; apply_sudo
+  log "LOCKDOWN: service stopped and token removed from the CT. Also revoke the token in Proxmox and/or cut the CT network from the firewall."
+}
+do_unlock() {
+  need_installed
+  [[ -f $CONF_DIR/bridge.env.locked ]] || die "No saved state"
+  mv -f "$CONF_DIR/bridge.env.locked" "$CONF_DIR/bridge.env"
+  LOCKDOWN=0; BYPASS=0; save; keep_token; write_env; write_unit; apply_sudo
+  [[ $LINK_MODE == manual ]] || systemctl start aioc
+  log "Lockdown disabled."
+}
+restart_if_enabled() { if [[ $LINK_MODE != manual && $(systemctl is-enabled aioc 2>/dev/null || true) == enabled ]]; then systemctl restart aioc; fi; }
+keep_token() { TOKEN=""; PASSW=""; if [[ -f $CONF_DIR/bridge.env ]]; then TOKEN=$(. "$CONF_DIR/bridge.env"; echo "${PVE_TOKEN:-}"); PASSW=$(. "$CONF_DIR/bridge.env"; echo "${PVE_PASS:-}"); fi; }
+do_bypass() {
+  [[ $EUID -eq 0 ]] || die "Run as root inside the container"
+  [[ -f $CONF ]] || die "Not installed"; load
+  case ${1:-status} in
+    on)
+      [[ $LOCKDOWN != 1 ]] || die "Lockdown is active: run unlock first"
+      [[ -t 0 ]] || die "Se necesita un terminal interactivo"
+      local min=${2:-60}
+      [[ $min =~ ^[0-9]+$ && $min -ge 1 && $min -le 1440 ]] || die "Minutes: 1-1440"
+      command -v whiptail >/dev/null || preflight
+      yn "BYPASS: Claude will run EVERYTHING without asking for $min min, then it turns itself off.\n\nUse it with a restrictive firewall and a recent snapshot.\nThe service will restart (you will need to reconnect the session).\n\nEnable?" n || cancel
+      BYPASS=1; save; keep_token; write_env; write_unit; restart_if_enabled
+      systemctl stop claude-bypass-off.timer >/dev/null 2>&1 || true
+      systemd-run --quiet --unit=claude-bypass-off --on-active="${min}m" "$(readlink -f "$0")" bypass off
+      log "Bypass ACTIVE for $min min. Disable earlier with: aioc bypass off";;
+    off)
+      BYPASS=0; save; keep_token; write_env; write_unit; restart_if_enabled
+      systemctl stop claude-bypass-off.timer >/dev/null 2>&1 || true
+      log "Bypass disabled.";;
+    status) echo "Bypass: $([[ $BYPASS == 1 ]] && echo ACTIVE || echo disabled) · forbidden by default: $SEC_NOBYPASS"
+            systemctl list-timers claude-bypass-off.timer --no-pager 2>/dev/null | sed -n '1,3p';;
+    *) die "Usage: aioc bypass on [minutes] | off | status";;
+  esac
+}
+do_refresh() {
+  need_installed; keep_token; write_scripts; write_env; apply_sudo; write_memory; write_unit; restart_if_enabled
+  log "Scripts and configuration re-applied (your settings and memory are untouched)."
+}
+do_update() {
+  [[ -f /opt/aioc/install.sh ]] || die "Not installed from the repo (missing /opt/aioc/install.sh)"
+  bash /opt/aioc/install.sh --pull
+  exec "$(readlink -f "$0")" refresh
+}
+do_backup() {
+  need_installed
+  local out=${1:-/root/aioc-backup-$(date +%F).tgz}
+  tar -czf "$out" -C / --ignore-failed-read home/claude/memory home/claude/work 2>/dev/null || true
+  chmod 600 "$out"
+  log "Backup written to $out (memory + workspace; no token or login). Copy it out of the CT, e.g.: pct pull <CTID> $out ./"
+}
+do_restore() {
+  [[ -n ${1:-} && -f $1 ]] || die "Usage: aioc restore <backup.tgz>"
+  need_installed
+  yn "Restore memory and workspace from $1? Existing files with the same name are overwritten." y || cancel
+  tar -xzf "$1" -C / home/claude/memory home/claude/work
+  chown -R claude:claude /home/claude/memory /home/claude/work
+  log "Restored. Settings are not part of the backup: use 'aioc reconfigure' and 'aioc link' on this container."
+}
+do_memory() {
+  need_installed; [[ -d /home/claude/memory ]] || die "Memory is disabled (reconfigure > sec)"
+  ${EDITOR:-nano} /home/claude/memory/INSTRUCTIONS.md
+  chown claude:claude /home/claude/memory/*.md
+}
+do_uninstall() {
+  need_installed
+  if [[ $PVE_LEVEL != none ]]; then pve_revoke; fi
+  yn "This removes the service, users claude/pvebridge, Claude Code, configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
+  systemctl disable --now aioc >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api
+  rm -rf /usr/local/lib/aioc /etc/claude /etc/claude-code "$CONF_DIR" /var/log/aioc /var/lib/aioc
+  userdel -r claude >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
+  systemctl daemon-reload
+  log "Uninstalled. Remove the session at claude.ai (Settings > Claude Code). If the Proxmox user was not deleted: pveum user delete $(pve_uid)"
+}
+
+case "${1:-install}" in
+  install) do_install;; reconfigure) do_reconfigure;; link) do_link;; relink) do_relink;;
+  status) do_status;; lockdown) do_lockdown;; unlock) do_unlock;; pve-cmds) do_pvecmds;; pve-revoke) need_installed; pve_revoke;; start|stop|restart|logs) do_service "$1";; memory) do_memory;; backup) shift; do_backup "$@";; restore) shift; do_restore "$@";; refresh) do_refresh;; update) do_update;; bypass) shift; do_bypass "$@";; uninstall) do_uninstall;;
+  *) sed -n '2,4p' "$0"; exit 1;;
+esac
