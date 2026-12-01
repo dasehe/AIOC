@@ -113,7 +113,7 @@ The installer creates `/home/claude/memory/INSTRUCTIONS.md` (your rules; edit th
 
 ## Commands
 
-`aioc <command>`: `install · reconfigure · link · relink · start · stop · restart · logs · status · lockdown · unlock · pve-cmds · pve-revoke · memory · backup · restore · bypass on|off · update · uninstall`. Details in [docs/COMMANDS.md](docs/COMMANDS.md).
+`aioc <command>`: `install · reconfigure · link · relink · start · stop · restart · logs · status · lockdown · unlock · pve-cmds · pve-revoke · memory · backup · restore · refresh · bypass on|off · update · uninstall`. Details in [docs/COMMANDS.md](docs/COMMANDS.md).
 
 ## Project status
 

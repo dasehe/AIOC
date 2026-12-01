@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # aioc.sh v1.0 — runs INSIDE a Debian/Ubuntu container (as root).
 # Network limits (Proxmox firewall/VLAN) are managed by you; this script sets up the AI agent (currently Claude Code) inside the CT.
-#   ./aioc.sh [install|reconfigure|link|relink|start|stop|restart|logs|status|lockdown|unlock|pve-cmds|pve-revoke|memory|backup|restore|bypass|update|uninstall]
+#   ./aioc.sh [install|reconfigure|link|relink|start|stop|restart|logs|status|lockdown|unlock|pve-cmds|pve-revoke|memory|backup|restore|refresh|bypass|update|uninstall]
 set -Eeuo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
@@ -726,7 +726,7 @@ do_install() {
   yn "Summary:\n\n$(summary)\n\nInstall?" y || cancel
   save; provision; apply_all
   if [[ $LINK_MODE != manual ]] && yn "Link your Claude account now?" y; then do_link; fi
-  echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | bypass on|off | update | uninstall"
+  echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | refresh | bypass on|off | update | uninstall"
 }
 
 do_service() {  # start | stop | restart | logs
