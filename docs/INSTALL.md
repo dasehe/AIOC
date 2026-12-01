@@ -111,6 +111,17 @@ Before touching anything AIOC reads the machine's host keys (RSA, ECDSA and ED25
 
 The key is installed with `no-agent-forwarding,no-port-forwarding,no-X11-forwarding`. Because the CT gets its IP by DHCP, a `from="…"` restriction is optional. Revoke access by deleting the user AIOC created, or the line ending in `aioc@<hostname>` in `authorized_keys`. In `sandbox`, Claude only gets SSH if you enable it here.
 
+## 5c. Local AI: Ollama / LM Studio (optional)
+
+The wizard (and `aioc reconfigure` > *Local AI*) can connect a model running on your own hardware. Claude then uses it with `local-ai`:
+
+- `local-ai ask "prompt" -f file` — one-shot answer from the local model (`-f -` reads stdin).
+- `local-ai agent "task"` — the local model works as an agent in `~/work`, with the same environment and permissions as Claude.
+
+Requirements: Ollama ≥ 0.14 or LM Studio ≥ 0.4.1 (both expose the Anthropic-compatible `/v1/messages`), listening on the LAN (Ollama: `OLLAMA_HOST=0.0.0.0`; LM Studio: *Serve on local network*), and the CT firewall allowing `IP:11434` (Ollama) or `IP:1234` (LM Studio). For `agent`, use a tool-calling model with ≥ 32K context (e.g. `qwen3-coder`, `gpt-oss:20b`).
+
+Content sent with `local-ai` is processed on your hardware, but whatever `local-ai` returns to Claude goes to the cloud like any other output.
+
 ## 5b. Verify the installation
 
 Open the container's session and ask it to run the checklist in [DIAGNOSTIC.md](DIAGNOSTIC.md) (environment, network boundary, Proxmox API and permissions). When it reports GOOD, take a snapshot (`pct snapshot <CTID> aioc-ok`).

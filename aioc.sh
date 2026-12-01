@@ -23,12 +23,13 @@ menu() { local m=$1 d=$2; shift 2; whiptail --title "$TITLE" --default-item "$d"
 onoff(){ [[ $1 == 1 ]] && echo ON || echo OFF; }
 PASSW=""; PVE_ADMIN_U=""; PVE_ADMIN_P=""
 declare -A SSH_PW=() SSH_ADM=() SSH_APW=() SSH_SUDO=()   # runtime only (never stored): passwords used once to install/create the SSH access
+LOCAL_TOKEN=""   # runtime only: new local AI token (empty = keep current)
 PVE_AUTO=0   # runtime only: 1 = create the Proxmox user/token with an admin login during apply
 
-VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA)
+VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL)
 defaults() {
   AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
-  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""
+  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
 }
 load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; }
 save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
@@ -158,7 +159,7 @@ sec_link() {
     manual "No service: you launch claude by hand")
 }
 summary() { cat <<EOF
-AI provider: $(provider_name)
+AI provider: $(provider_name) · Local AI: $LOCAL_AI${LOCAL_MODEL:+ ($LOCAL_MODEL @ $LOCAL_URL)}
 Environment: $ENV_MODE · Proxmox: $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
 SSH from the CT: $SSH_KEYS $SSH_TARGETS · Linking: $LINK_MODE
 Security: confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY
@@ -368,6 +369,61 @@ printf '%s\n' "$hdr" |
   curl -sS -K - "${G[@]}" --max-time 120 "${TLS[@]}" -X "$m" "${args[@]}" \
        -w '\n[HTTP %{http_code}]\n' "https://$host:8006/api2/json$p"
 EOS
+  cat >/usr/local/bin/local-ai <<'EOS'
+#!/usr/bin/env bash
+# local-ai — use the local model (Ollama / LM Studio) configured in AIOC.
+set -euo pipefail
+CF=${AIOC_LOCAL_ENV:-$HOME/.config/aioc/local.env}
+[[ -r $CF ]] || { echo "local-ai: not configured (run 'aioc reconfigure' as root > Local AI)" >&2; exit 2; }
+. "$CF"
+LOG=$HOME/.local/state/aioc/local-ai.log; mkdir -p "${LOG%/*}"
+usage() { cat >&2 <<'EOF'
+Usage:
+  local-ai ask "prompt" [-f file ...] [-m model] [--max N]   one-shot answer (-f - reads stdin)
+  local-ai agent "task" [-m model]                            local model works as an agent in ~/work
+  local-ai models | test | info
+EOF
+exit 1; }
+cmd=${1:-}; shift || true
+model=$LOCAL_MODEL; files=(); max=4096; prompt=""
+while (( $# )); do
+  case $1 in
+    -m) model=$2; shift 2;; -f) files+=("$2"); shift 2;; --max) max=$2; shift 2;;
+    -h|--help) usage;; *) prompt+="${prompt:+ }$1"; shift;;
+  esac
+done
+H=(-H "content-type: application/json" -H "x-api-key: $LOCAL_TOKEN" -H "Authorization: Bearer $LOCAL_TOKEN" -H "anthropic-version: 2023-06-01")
+logl() { printf '%s %s model=%s %s\n' "$(date -Is)" "$1" "$model" "${2:-}" >>"$LOG"; }
+ask() {  # $1 = full prompt text
+  local body out
+  body=$(jq -n --arg m "$model" --argjson max "$max" --rawfile p /dev/stdin '{model:$m,max_tokens:$max,messages:[{role:"user",content:$p}]}' <<<"$1")
+  out=$(curl -sS -m 900 "${H[@]}" "$LOCAL_URL/v1/messages" -d "$body") || { echo "local-ai: cannot reach $LOCAL_URL" >&2; exit 3; }
+  jq -er '[.content[]? | select(.type=="text") | .text] | join("")' <<<"$out" 2>/dev/null || { echo "local-ai: unexpected reply: ${out:0:400}" >&2; exit 4; }
+}
+case $cmd in
+  info)   echo "backend=$LOCAL_AI url=$LOCAL_URL model=$LOCAL_MODEL";;
+  models) curl -sS -m 10 "${H[@]}" "$LOCAL_URL/v1/models" | jq -r '.data[]?.id';;
+  test)   r=$(ask "Reply with exactly: OK") && echo "local-ai OK ($model @ $LOCAL_URL): $r";;
+  ask)
+    [[ -n $prompt || ${#files[@]} -gt 0 ]] || usage
+    full=$prompt
+    for f in "${files[@]}"; do
+      if [[ $f == - ]]; then full+=$'\n\n--- stdin ---\n'"$(cat)"; continue; fi
+      [[ -r $f ]] || { echo "local-ai: cannot read $f" >&2; exit 1; }; full+=$'\n\n--- file: '"$f"$' ---\n'"$(cat "$f")"
+    done
+    logl ask "files=${#files[@]} chars=${#full}"; ask "$full";;
+  agent)
+    [[ -n $prompt ]] || usage
+    [[ -z ${AIOC_LOCAL_AGENT:-} ]] || { echo "local-ai: nested agents are not allowed" >&2; exit 1; }
+    logl agent "chars=${#prompt}"
+    cd "$HOME/work"
+    AIOC_LOCAL_AGENT=1 ANTHROPIC_BASE_URL=$LOCAL_URL ANTHROPIC_AUTH_TOKEN=$LOCAL_TOKEN ANTHROPIC_API_KEY="" \
+    ANTHROPIC_MODEL=$model ANTHROPIC_DEFAULT_OPUS_MODEL=$model ANTHROPIC_DEFAULT_SONNET_MODEL=$model ANTHROPIC_DEFAULT_HAIKU_MODEL=$model \
+    CLAUDE_CODE_SUBAGENT_MODEL=$model CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
+      claude -p "$prompt" --model "$model" --output-format text;;
+  *) usage;;
+esac
+EOS
   cat >/usr/local/bin/pve-api <<'EOS'
 #!/bin/sh
 exec sudo -n -u pvebridge /usr/local/lib/aioc/pve-api-real "$@"
@@ -393,6 +449,7 @@ case $PVE_LEVEL in
   operator) allow+=('Bash(pve-api GET:*)'); ask+=('Bash(pve-api POST:*)' 'Bash(pve-api PUT:*)'); deny+=('Bash(pve-api DELETE:*)');;
   admin)    allow+=('Bash(pve-api GET:*)'); ask+=('Bash(pve-api POST:*)' 'Bash(pve-api PUT:*)' 'Bash(pve-api DELETE:*)');;
 esac
+if [[ ${LOCAL_AI:-none} != none ]]; then allow+=('Bash(local-ai:*)'); fi
 if [[ $SSH_KEYS == yes ]]; then deny+=('Read(~/.ssh/**)'); elif [[ $ENV_MODE != full ]]; then deny+=('Bash(ssh:*)' 'Bash(scp:*)' 'Bash(sftp:*)'); fi
 mode=default; [[ $ASK == 1 && $ENV_MODE != sandbox ]] || mode=acceptEdits   # sandbox: edits in the workspace are free, network asks
 mkdir -p /etc/claude-code
@@ -410,6 +467,15 @@ cat >/etc/claude-code/CLAUDE.md <<EOF
 - Before any state-changing action (POST/PUT/DELETE, power off, delete, restore), explain the impact and take a snapshot/backup when appropriate.
 - Never store or print credentials. pve-api calls are audited.
 EOF
+if [[ ${LOCAL_AI:-none} != none ]]; then cat >>/etc/claude-code/CLAUDE.md <<EOF
+
+# Local AI (runs on the user's own hardware: \`$LOCAL_MODEL\` via $LOCAL_AI at $LOCAL_URL)
+- \`local-ai ask "prompt" [-f file ...]\`: one-shot answer from the local model (`-f -` reads stdin).
+- \`local-ai agent "task"\`: the local model works as an agent in ~/work with this same environment and permissions; returns its final report.
+- Use it when the user asks for local compute or for files/tasks that should be processed locally, or to offload bulk work (summaries, classification, drafts). It is weaker than you: give precise tasks and review its output.
+- \`local-ai models\` lists models; \`-m <model>\` picks another one.
+EOF
+fi
 if [[ ${MEMORY:-1} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
 
 # User instructions and memory
@@ -419,7 +485,7 @@ EOF
 fi
 chmod 644 /etc/claude-code/CLAUDE.md
 EOS
-  chmod 755 /usr/local/lib/aioc/pve-api-real /usr/local/lib/aioc/gen-settings.sh /usr/local/bin/pve-api
+  chmod 755 /usr/local/lib/aioc/pve-api-real /usr/local/lib/aioc/gen-settings.sh /usr/local/bin/pve-api /usr/local/bin/local-ai
 }
 
 write_env() {
@@ -442,6 +508,9 @@ ASK=$SEC_ASK
 NOBYPASS=$([[ $BYPASS == 1 ]] && echo 0 || echo "$SEC_NOBYPASS")
 LOCKRULES=$SEC_LOCKRULES
 SSH_KEYS=$SSH_KEYS
+LOCAL_AI=$LOCAL_AI
+LOCAL_MODEL=$(printf '%q' "$LOCAL_MODEL")
+LOCAL_URL=$(printf '%q' "$LOCAL_URL")
 EOF
   )
   chgrp pvebridge "$CONF_DIR"; chmod 750 "$CONF_DIR"   # pvebridge must traverse the directory
@@ -575,9 +644,17 @@ setup_ssh() {
   echo "Recommended authorized_keys prefix: no-agent-forwarding,no-port-forwarding,no-X11-forwarding (CT IP changes with DHCP, so 'from=' is optional)"
   if (( failed )); then read -rp "Some targets failed (see above). Press Enter to continue… " _ </dev/tty || true; fi
 }
+write_local() {
+  local d=/home/claude/.config/aioc f=/home/claude/.config/aioc/local.env old=""
+  install -d -m 0700 -o claude -g claude /home/claude/.config "$d"
+  [[ -f $f ]] && old=$(sed -n "s/^LOCAL_TOKEN=//p" "$f" | tr -d "'")
+  if [[ $LOCAL_AI == none ]]; then rm -f "$f"; return 0; fi
+  ( umask 077; printf 'LOCAL_AI=%s\nLOCAL_URL=%q\nLOCAL_MODEL=%q\nLOCAL_TOKEN=%q\n' "$LOCAL_AI" "$LOCAL_URL" "$LOCAL_MODEL" "${LOCAL_TOKEN:-${old:-local}}" >"$f" )
+  chown claude:claude "$f"
+}
 apply_all() {
   fetch_ca; get_token
-  write_scripts; write_env; apply_sudo; write_memory; write_unit; setup_ssh
+  write_scripts; write_local; write_env; apply_sudo; write_memory; write_unit; setup_ssh
   if [[ $LINK_MODE != manual && $(systemctl is-enabled aioc 2>/dev/null || true) == enabled ]]; then systemctl restart aioc; fi
 }
 
@@ -606,6 +683,31 @@ choose_provider() {
     msg "$p support is coming soon.\n\nFor now AIOC runs with Anthropic Claude. Pick Claude to continue."
   done
 }
+local_models() {  # $1=url $2=token -> model ids (Ollama and LM Studio both serve /v1/models)
+  curl -sS -m 8 -H "Authorization: Bearer ${2:-local}" "$1/v1/models" 2>/dev/null | jq -r '.data[]?.id' 2>/dev/null || true
+}
+sec_local() {
+  local b def tok mods m opts=()
+  b=$(menu "Local AI (optional): a model on your own hardware that Claude can use as a helper, and that can work in this CT's workspace.\n\nWhich local server?" "${LOCAL_AI:-none}" \
+    none     "No local AI" \
+    ollama   "Ollama (default port 11434)" \
+    lmstudio "LM Studio server (default port 1234)")
+  LOCAL_AI=$b; [[ $b == none ]] && { LOCAL_URL=""; LOCAL_MODEL=""; return; }
+  def=$LOCAL_URL; [[ -n $def ]] || { [[ $b == ollama ]] && def="http://192.168.1.10:11434" || def="http://192.168.1.10:1234"; }
+  LOCAL_URL=$(inp "URL of the $b server (it must listen on the LAN, not only on localhost; Ollama: OLLAMA_HOST=0.0.0.0):" "$def"); LOCAL_URL=${LOCAL_URL%/}
+  tok=$(pass "API token if the server requires one (LM Studio 'Require Authentication'). Empty = none / keep current:")
+  [[ -z $tok ]] || LOCAL_TOKEN=$tok
+  [[ -n $tok ]] || tok=$(sed -n 's/^LOCAL_TOKEN=//p' /home/claude/.config/aioc/local.env 2>/dev/null | tr -d "'" || true)
+  command -v jq >/dev/null || apt-get install -y -qq jq curl >/dev/null
+  mods=$(local_models "$LOCAL_URL" "$tok")
+  if [[ -n $mods ]]; then
+    while read -r m; do opts+=("$m" ""); done <<<"$mods"
+    LOCAL_MODEL=$(menu "Model to use (tool-calling capable with >= 32K context is needed for 'local-ai agent'):" "${LOCAL_MODEL:-${opts[0]}}" "${opts[@]}")
+  else
+    msg "Could not list models at $LOCAL_URL.\n\nCheck that the server is running, listens on the LAN and that this CT's firewall allows it. You can type the model name anyway and fix it later with: aioc reconfigure"
+    LOCAL_MODEL=$(inp "Model name (e.g. qwen3-coder, gpt-oss:20b):" "$LOCAL_MODEL")
+  fi
+}
 do_install() {
   preflight; load
   [[ ! -f $CONF ]] || die "Already installed. Use: aioc reconfigure | uninstall"
@@ -620,6 +722,7 @@ do_install() {
              msg "SANDBOX: Claude can work freely inside this CT, but its permissions ask you before anything that can reach the network (downloads, package installs, web) and it has no sudo, no SSH and no Proxmox.\n\nThese are guard rails inside the CT. The real wall is the Proxmox firewall on this CT: see docs/INSTALL.md section 6 to cut it off from your LAN.";;
     full)    sec_full;;
   esac
+  if yn "LOCAL AI (optional)\n\nDo you have Ollama or LM Studio on your network?\n\nClaude will be able to hand tasks to it ('local-ai'), using your own hardware, and the local model can work in this CT's workspace too." n; then sec_local; fi
   yn "Summary:\n\n$(summary)\n\nInstall?" y || cancel
   save; provision; apply_all
   if [[ $LINK_MODE != manual ]] && yn "Link your Claude account now?" y; then do_link; fi
@@ -825,9 +928,9 @@ do_reconfigure() {
   local c
   while :; do
     c=$(menu "Reconfigure — environment: $ENV_MODE · Proxmox: $PVE_LEVEL · linking: $LINK_MODE" apply \
-      ai "AI provider: $(provider_name)" env "Environment: sandbox / full" pve "Proxmox access (and token)" ssh "SSH into your network" sec "Security options" \
+      ai "AI provider: $(provider_name)" local "Local AI (Ollama / LM Studio): $LOCAL_AI" env "Environment: sandbox / full" pve "Proxmox access (and token)" ssh "SSH into your network" sec "Security options" \
       link "Linking mode (other account: 'relink')" apply "APPLY and exit" quit "Exit without applying")
-    case $c in ai) choose_provider;; env) sec_env;; pve) sec_pve;; ssh) sec_ssh;; sec) sec_menu;; link) sec_link;; apply) break;; quit) exit 0;; esac
+    case $c in ai) choose_provider;; local) sec_local;; env) sec_env;; pve) sec_pve;; ssh) sec_ssh;; sec) sec_menu;; link) sec_link;; apply) break;; quit) exit 0;; esac
   done
   yn "This will be applied:\n\n$(summary)\n\nConfirm?" y || cancel
   save; apply_all
@@ -840,6 +943,7 @@ do_status() {
   echo -n "Private-range probe 172.31.255.254:80 (should be blocked if your firewall restricts it): "
   if timeout 4 bash -c '</dev/tcp/172.31.255.254/80' 2>/dev/null; then echo "reachable"; else echo "not reachable"; fi
   if [[ $PVE_LEVEL != none ]]; then echo -n "Proxmox API: "; su - claude -c 'pve-api GET /version' | tail -n 2 | tr '\n' ' '; echo; fi
+  if [[ $LOCAL_AI != none ]]; then echo -n "Local AI: "; su - claude -c 'local-ai test' 2>&1 | tail -n 1; fi
   echo "Last API calls:"; tail -n 5 /var/log/aioc/audit.log 2>/dev/null || echo "(no records)"
 }
 do_lockdown() {
@@ -920,7 +1024,7 @@ do_uninstall() {
   if [[ $PVE_LEVEL != none ]]; then pve_revoke; fi
   yn "This removes the service, users claude/pvebridge, Claude Code, configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
   systemctl disable --now aioc >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api
+  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai
   rm -rf /usr/local/lib/aioc /etc/claude /etc/claude-code "$CONF_DIR" /var/log/aioc /var/lib/aioc
   userdel -r claude >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
   systemctl daemon-reload

@@ -2,7 +2,7 @@
 
 **Give your AI a home lab. Cloud brain, local hands.**
 
-Cloud AI agents are powerful, but they can't see your network and their sandbox limits what they can download, install or run. **AIOC** puts a Linux container in your own Proxmox where an AI agent works under *your* rules: a **sandbox** to experiment freely, and a **full** environment for real work on your local network — driven from your phone or browser, with the power of the online model (or a local one, soon).
+Cloud AI agents are powerful, but they can't see your network and their sandbox limits what they can download, install or run. **AIOC** puts a Linux container in your own Proxmox where an AI agent works under *your* rules: a **sandbox** to experiment freely, and a **full** environment for real work on your local network — driven from your phone or browser, with the power of the online model (plus your own local model as a helper).
 
 You decide what each container can reach. When something goes wrong you roll it back, destroy it and recreate it in minutes.
 
@@ -13,7 +13,7 @@ You decide what each container can reach. When something goes wrong you roll it 
 | **Anthropic Claude** | [Claude Code](https://code.claude.com) + Remote Control, driven from [claude.ai/code](https://claude.ai/code) | ✅ Available |
 | Google Gemini | Gemini CLI | 🔜 Coming soon |
 | OpenAI | Codex CLI | 🔜 Coming soon |
-| Local (Ollama / LM Studio) | Model served on your LAN, nothing leaves your network | 🔜 Coming soon |
+| Local (Ollama / LM Studio) | Helper for Claude: `local-ai` hands tasks to a model on your own hardware, which can also work in the CT workspace | ✅ Available (as helper) · standalone 🔜 |
 
 The wizard asks which provider to use; today only Claude can be selected. The rest of this documentation describes the Claude flow.
 

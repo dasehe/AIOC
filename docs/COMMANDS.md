@@ -40,6 +40,17 @@ Environment variables for `install.sh`: `CB_REPO` (owner/repo), `CB_REF` (branch
 | `/var/log/aioc/audit.log` | Every `pve-api` call (time, node, method, path, parameter names). |
 | `aioc.service` | systemd unit that keeps the Remote Control server running. |
 
+## `local-ai` (local model, if configured)
+
+```bash
+local-ai info | models | test
+local-ai ask "summarize" -f /home/claude/work/app.log [-m model] [--max 4096]
+cat data.csv | local-ai ask "classify each row" -f -
+local-ai agent "write tests for ~/work/tool.py and run them"
+```
+
+Config: `/home/claude/.config/aioc/local.env` (0600). Log: `/home/claude/.local/state/aioc/local-ai.log` (metadata only).
+
 ## `pve-api` (what Claude uses for Proxmox)
 
 ```
