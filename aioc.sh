@@ -991,7 +991,7 @@ do_bypass() {
   esac
 }
 do_refresh() {
-  need_installed; keep_token; write_scripts; write_env; apply_sudo; write_memory; write_unit; restart_if_enabled
+  need_installed; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; write_unit; restart_if_enabled
   log "Scripts and configuration re-applied (your settings and memory are untouched)."
 }
 do_update() {
