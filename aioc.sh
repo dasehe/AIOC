@@ -606,7 +606,7 @@ setup_ssh() {
   [[ $SSH_KEYS == yes ]] || { SSH_PW=(); SSH_ADM=(); SSH_APW=(); SSH_SUDO=(); return 0; }
   local t h u keys fp pub adm isp newpve=0 res=() failed=0 err=$T/ssherr kh=/home/claude/.ssh/known_hosts
   ensure_ct_key
-  su - claude -c "printf 'Host *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n' > ~/.ssh/config; touch ~/.ssh/known_hosts"
+  su - claude -c "umask 077; touch ~/.ssh/known_hosts ~/.ssh/config; grep -q 'StrictHostKeyChecking yes' ~/.ssh/config || printf '\nHost *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n' >> ~/.ssh/config"
   if (( ${#SSH_PW[@]} + ${#SSH_ADM[@]} )) && ! command -v sshpass >/dev/null; then apt-get install -y -qq sshpass >/dev/null || warn "Could not install sshpass: add the key by hand"; fi
   pub=$(cat /home/claude/.ssh/id_ed25519.pub)
   for t in $SSH_TARGETS; do
