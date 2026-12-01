@@ -620,7 +620,6 @@ setup_ssh() {
     fi
     if [[ -n ${SSH_ADM[$t]:-} ]]; then
       adm=${SSH_ADM[$t]}
-      b64=$(ssh_remote_script "$u" "$pub" "${SSH_SUDO[$t]:-0}" | base64 -w0)
       if ssh_remote_script "$u" "$pub" "${SSH_SUDO[$t]:-0}" | ssh_admin "$adm" "$h" "${SSH_APW[$t]}" >/dev/null 2>"$err"; then
         log "User '$u' created on $h with this CT's key."
         isp=$(echo 'command -v pveum >/dev/null 2>&1 && echo IS_PROXMOX' | ssh_admin "$adm" "$h" "${SSH_APW[$t]}" 2>/dev/null || true)
