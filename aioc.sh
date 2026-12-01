@@ -397,7 +397,7 @@ logl() { printf '%s %s model=%s %s\n' "$(date -Is)" "$1" "$model" "${2:-}" >>"$L
 ask() {  # $1 = full prompt text
   local body out
   body=$(jq -n --arg m "$model" --argjson max "$max" --rawfile p /dev/stdin '{model:$m,max_tokens:$max,messages:[{role:"user",content:$p}]}' <<<"$1")
-  out=$(curl -sS -m 900 "${H[@]}" "$LOCAL_URL/v1/messages" -d "$body") || { echo "local-ai: cannot reach $LOCAL_URL" >&2; exit 3; }
+  out=$(curl -sS -m 900 "${H[@]}" "$LOCAL_URL/v1/messages" --data-binary @- <<<"$body") || { echo "local-ai: cannot reach $LOCAL_URL" >&2; exit 3; }
   jq -er '[.content[]? | select(.type=="text") | .text] | join("")' <<<"$out" 2>/dev/null || { echo "local-ai: unexpected reply: ${out:0:400}" >&2; exit 4; }
 }
 case $cmd in
