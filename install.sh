@@ -35,7 +35,7 @@ case "$1" in Username*) echo x-access-token;; *) echo "$GH_TOKEN";; esac
 EOS
   chmod 700 "$ASKF"
 
-  fetch() {  # fetch [con_token]
+  fetch() {  # fetch [auth]
     mkdir -p "$DEST"; cd "$DEST"
     [[ -d .git ]] || { git init -q; git remote add origin "$URL"; }
     git remote set-url origin "$URL"
