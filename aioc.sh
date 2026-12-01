@@ -1002,7 +1002,7 @@ do_update() {
 do_backup() {
   need_installed
   local out=${1:-/root/aioc-backup-$(date +%F).tgz}
-  tar -czf "$out" -C / --ignore-failed-read home/claude/memory home/claude/work 2>/dev/null || true
+  ( umask 077; tar -czf "$out" -C / --ignore-failed-read home/claude/memory home/claude/work 2>/dev/null ) || true
   chmod 600 "$out"
   log "Backup written to $out (memory + workspace; no token or login). Copy it out of the CT, e.g.: pct pull <CTID> $out ./"
 }
