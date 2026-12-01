@@ -1023,7 +1023,7 @@ do_uninstall() {
   if [[ $PVE_LEVEL != none ]]; then pve_revoke; fi
   yn "This removes the service, users claude/pvebridge, Claude Code, configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
   systemctl disable --now aioc >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai
+  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai /usr/local/bin/claude
   rm -rf /usr/local/lib/aioc /etc/claude /etc/claude-code "$CONF_DIR" /var/log/aioc /var/lib/aioc
   userdel -r claude >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
   systemctl daemon-reload
