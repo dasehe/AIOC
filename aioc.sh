@@ -909,7 +909,7 @@ pve_pam_ensure() {  # create/update the Linux account behind a @pam user, on the
   fi
 }
 pve_ok() { jq -e 'has("errors") | not' >/dev/null 2>&1; }
-pve_root_provision() {  # FULL AUTO: API token of root@pam itself (privsep off = same powers as root) and root SSH on the host
+pve_root_provision() {  # FULL AUTO: API token of root@pam itself (privsep off: all of root@pam's permissions) and root SSH on the host
   local r secret tid fp kh=$T/kh_pve
   tid="aioc-$(hostname)"; tid=${tid,,}
   pve_login "FULL AUTO: AIOC will create an API token for root@pam in Proxmox (full control).\n\nEnter the Proxmox ROOT login (root@pam). Used once; the password is NOT stored:" || return 1
@@ -919,7 +919,7 @@ pve_root_provision() {  # FULL AUTO: API token of root@pam itself (privsep off =
   secret=$(jq -r '.data.value // empty' <<<"$r" 2>/dev/null || true)
   [[ -n $secret ]] || { warn "Could not create the token: $r"; pve_clear; return 1; }
   TOKEN="root@pam!$tid=$secret"
-  log "Token created: root@pam!$tid (privilege separation off: same powers as root in Proxmox)."
+  log "Token created: root@pam!$tid (privilege separation off: all permissions of root@pam; Proxmox still refuses a few root-only operations to API tokens, such as LXC feature flags and the batch execute endpoint)."
   command -v sshpass >/dev/null || apt-get install -y -qq sshpass >/dev/null 2>&1 || true
   fp=$(ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null | ssh-keygen -lf - 2>/dev/null || true)
   if [[ -n $fp ]] && command -v sshpass >/dev/null && yn "Also give Claude root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored).\n\nTrust this host key?\n\n$fp" y; then

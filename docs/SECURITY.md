@@ -21,7 +21,7 @@ Rule of thumb: **rely on the firewall and the token role, not on the model's goo
 
 - **sandbox** (default): no sudo, no `ssh`/`scp`, confirmations on, `pve-api` limited by your level. The token is unreadable by the `claude` user.
 - **full**: passwordless sudo and broad permissions. Claude is effectively root inside the CT and can read any secret stored there, including the Proxmox token. Use it for disposable labs, keep the firewall tight, and prefer Proxmox access `none` or `readonly`.
-- **fullauto**: no restrictions and no confirmations. Same as `full`, plus bypass-permissions mode, no managed rules, no blocked `pve-api` paths (consoles, `/access`, `execute`), a `root@pam` API token (privilege separation off) and optional root SSH on the Proxmox host. Only the CT firewall, your snapshots and backups stand between a mistake and its consequences. The audit log stays on.
+- **fullauto**: no restrictions and no confirmations. Same as `full`, plus bypass-permissions mode, no managed rules, no blocked `pve-api` paths (consoles, `/access`, `execute`), a `root@pam` API token (privilege separation off; Proxmox still refuses a few root-only operations to tokens, such as LXC feature flags and `execute`) and optional root SSH on the Proxmox host. Only the CT firewall, your snapshots and backups stand between a mistake and its consequences. The audit log stays on.
 
 ## Proxmox access levels
 
