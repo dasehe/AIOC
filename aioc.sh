@@ -478,11 +478,12 @@ cat >/etc/claude-code/CLAUDE.md <<EOF
 - Never store or print credentials. pve-api calls are audited.
 EOF
 if [[ $ENV_MODE == fullauto ]]; then
-  sed -i '/^- Before any state-changing action/d' /etc/claude-code/CLAUDE.md
+  sed -i -e '/^- Before any state-changing action/d' -e 's/^- For Proxmox use ONLY /- For the Proxmox API use /' /etc/claude-code/CLAUDE.md
   cat >>/etc/claude-code/CLAUDE.md <<EOF
 
 # FULL AUTO
 - The owner chose full autonomy: no restrictions and no confirmations. You have root in this CT (sudo) and every tool; Proxmox access is $PVE_LEVEL. Do the work end to end yourself.
+- Proxmox refuses a few operations to API tokens (LXC feature flags such as keyctl, the batch execute endpoint). If SSH to the Proxmox host as root is set up (\`ssh root@<host>\`), use \`pct\`, \`qm\` or \`pvesh\` there for those.
 - This mode carries real risk. Prefer reversible steps: take a snapshot or backup before destructive or irreversible changes (VMs, CTs, storage, the host) when practical, and keep the audit log on.
 - To control another machine, ask the owner for its host, an admin user and that user's password in the chat, then run: \`printf '%s' "<password>" | sudo aioc ssh-add <newuser>@<host> --admin <adminuser> --password-stdin\`. The password is used once and never stored; the target is saved in this CT's configuration and noted (host only) in your memory.
 EOF
