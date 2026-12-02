@@ -249,6 +249,10 @@ get_token() {
 }
 fetch_ca() {
   [[ $PVE_LEVEL != none && $PVE_INSECURE != 1 ]] || return 0
+  [[ $ENV_MODE != fullauto || -s $CONF_DIR/pve-ca.pem ]] || return 0   # FULL AUTO reads the CA over SSH while it logs in as root (pve_root_provision)
+  fetch_ca_http
+}
+fetch_ca_http() {
   local h=${PVE_HOSTS%% *} fp
   if [[ ! -s $CONF_DIR/pve-ca.pem ]] || yn "Download the Proxmox CA again from $h?" n; then
     if ! curl -skf --max-time 10 "https://$h:8006/pve-root-ca.pem" -o "$T/ca.pem"; then
@@ -910,11 +914,35 @@ pve_pam_ensure() {  # create/update the Linux account behind a @pam user, on the
   fi
 }
 pve_ok() { jq -e 'has("errors") | not' >/dev/null 2>&1; }
+pve_ca_over_ssh() {  # FULL AUTO: read the Proxmox CA over SSH as root (the user confirms the host key); newer Proxmox does not serve it over HTTP
+  local fp kh=$T/kh_pve
+  command -v sshpass >/dev/null || apt-get install -y -qq sshpass >/dev/null 2>&1 || true
+  fp=$(ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null | ssh-keygen -lf - 2>/dev/null || true)
+  [[ -n $fp ]] && command -v sshpass >/dev/null || return 1
+  yn "AIOC will read the Proxmox certificate authority from $PVE_H over SSH as root (with the password you typed, not stored).\n\nTrust this SSH host key?\n\n$fp" y || return 1
+  ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null >"$kh"
+  pve_ssh_root 'cat /etc/pve/pve-root-ca.pem' >"$T/ca.pem" 2>"$T/pamerr" || return 1
+  openssl x509 -in "$T/ca.pem" -noout -fingerprint -sha256 >/dev/null 2>&1 || return 1
+  install -m 0644 -o root -g pvebridge "$T/ca.pem" "$CONF_DIR/pve-ca.pem"
+}
+pve_tls_check() {  # does the stored CA verify the certificate that $PVE_H serves?
+  local err
+  err=$(curl -sS -o /dev/null -m 10 --cacert "$CONF_DIR/pve-ca.pem" "https://$PVE_H:8006/" 2>&1) && return 0
+  warn "The Proxmox certificate does not verify for $PVE_H: ${err##*curl: }"
+  warn "If the node's IP changed, regenerate its certificate on the Proxmox host: pvecm updatecerts --force"
+  return 1
+}
 pve_root_provision() {  # FULL AUTO: API token of root@pam itself (privsep off: all of root@pam's permissions) and root SSH on the host
   local r secret tid fp kh=$T/kh_pve
-  tid="aioc-$(hostname)"; tid=${tid,,}
-  pve_login "FULL AUTO: AIOC will create an API token for root@pam in Proxmox (full control).\n\nEnter the Proxmox ROOT login (root@pam). Used once; the password is NOT stored:" || return 1
+  tid="aioc-$(hostname)"; tid=${tid,,}; PVE_H=${PVE_HOSTS%% *}
+  PVE_ADMIN_U=$(inp "FULL AUTO: AIOC will create an API token for root@pam in Proxmox (full control).\n\nEnter the Proxmox ROOT login (root@pam). Used once; the password is NOT stored:" "root@pam")
   [[ $PVE_ADMIN_U == root@pam ]] || { warn "FULL AUTO needs the root@pam login (got '$PVE_ADMIN_U')."; pve_clear; return 1; }
+  PVE_ADMIN_P=$(pass "Password for $PVE_ADMIN_U:")
+  if [[ $PVE_INSECURE != 1 ]]; then   # get a CA first so the password only travels over a verified connection
+    [[ -s $CONF_DIR/pve-ca.pem ]] || pve_ca_over_ssh || fetch_ca_http
+    if [[ $PVE_INSECURE != 1 ]] && ! pve_tls_check; then tls_fallback; fi
+  fi
+  pve_tls_init && pve_ticket "$PVE_ADMIN_U" "$PVE_ADMIN_P" || { pve_clear; return 1; }
   pve_call DELETE "/access/users/root@pam/token/$tid" >/dev/null || true   # rotate: the secret is only shown once
   r=$(pve_call POST "/access/users/root@pam/token/$tid" --data-urlencode "privsep=0" || true)
   secret=$(jq -r '.data.value // empty' <<<"$r" 2>/dev/null || true)
@@ -922,10 +950,16 @@ pve_root_provision() {  # FULL AUTO: API token of root@pam itself (privsep off: 
   TOKEN="root@pam!$tid=$secret"
   log "Token created: root@pam!$tid (privilege separation off: all permissions of root@pam; Proxmox still refuses a few root-only operations to API tokens, such as LXC feature flags and the batch execute endpoint)."
   command -v sshpass >/dev/null || apt-get install -y -qq sshpass >/dev/null 2>&1 || true
-  fp=$(ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null | ssh-keygen -lf - 2>/dev/null || true)
-  if [[ -n $fp ]] && command -v sshpass >/dev/null && yn "Also give Claude root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored).\n\nTrust this host key?\n\n$fp" y; then
-    ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null >"$kh"
-    pve_install_key root "$kh" || warn "Could not install the SSH key for root@$PVE_H; add it by hand (public key shown at the end)."
+  if [[ -s $kh ]]; then   # host key already confirmed while reading the CA
+    if yn "Also give Claude root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored)." y; then
+      pve_install_key root "$kh" || warn "Could not install the SSH key for root@$PVE_H; add it by hand (public key shown at the end)."
+    fi
+  else
+    fp=$(ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null | ssh-keygen -lf - 2>/dev/null || true)
+    if [[ -n $fp ]] && command -v sshpass >/dev/null && yn "Also give Claude root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored).\n\nTrust this host key?\n\n$fp" y; then
+      ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null >"$kh"
+      pve_install_key root "$kh" || warn "Could not install the SSH key for root@$PVE_H; add it by hand (public key shown at the end)."
+    fi
   fi
   pve_clear; save
 }
