@@ -13,13 +13,14 @@
 | `relink` | Log out and link again (switch Claude account). |
 | `status` | Service state, Internet check, reachability test of a private address, Proxmox API check, last audited calls. |
 | `lockdown` / `unlock` | Panic button: stop the service, remove the token and sudo from the CT / restore. Also cut the network and revoke the token on Proxmox. |
-| `pve-revoke` | Deletes this CT's Proxmox user and token (asks for an admin login once, not stored). |
+| `pve-revoke` | Deletes this CT's Proxmox user and token (asks for an admin login once, not stored). With a FULL AUTO `root@pam` token it deletes only the token, never the `root@pam` user. |
 | `pve-cmds` | Prints the `pveum` commands to create the user, role, token and ACL on the Proxmox host. |
 | `memory` | Edit your instructions file for Claude. |
 | `backup [file]` / `restore <file>` | Save/restore the persistent memory and workspace (no token, no login) to rebuild a container without losing context. Run `restore` on the fresh container after `install`. |
 | `bypass on [min]` / `off` / `status` | Temporarily allow bypass-permissions mode (1–1440 min, default 60). Remote Control mode only. |
 | `update` | Pull the latest version of the repo and re-apply the configuration (keeps your settings and memory). |
 | `refresh` | Re-apply scripts/config from the current files, no download. |
+| `ssh-add NEWUSER@HOST [--admin USER] [--no-sudo] --password-stdin` | Add an SSH target without the wizard (run as root, e.g. `printf '%s' "$PW" \| sudo aioc ssh-add claude@10.0.0.5 --admin root --password-stdin`). Logs in once as the admin account to create the user, install this CT's key (and passwordless sudo unless `--no-sudo`), then saves the target. The password is read from stdin, used once and never stored. On a Proxmox host in FULL AUTO it creates a `root@pam` API token. |
 | `uninstall` | Remove service, users, Claude Code, configuration **and memory**. |
 
 Environment variables for `install.sh`: `CB_REPO` (owner/repo), `CB_REF` (branch/tag/commit), `CB_HOST`, `CB_URL`, `GH_TOKEN` (private repos).

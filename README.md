@@ -68,7 +68,7 @@ Each shows up as its own session in claude.ai/code. Layouts, templates, rebuild 
    less install.sh && bash install.sh
    ```
 
-3. **Pick a mode**: **SANDBOX** (Claude stays inside the CT; downloads only with your approval) or **FULL** (everything allowed; the wizard creates a restricted user, the `AI-Administrators` group and a token on your Proxmox, and can set up other machines over SSH, using admin logins you type once).
+3. **Pick a mode**: **SANDBOX** (Claude stays inside the CT; downloads only with your approval), **FULL** (everything allowed; the wizard creates a restricted user, the `AI-Administrators` group and a token on your Proxmox, and can set up other machines over SSH, using admin logins you type once) or **FULL AUTO** (no restrictions and no confirmations: root in the CT, a `root@pam` token on Proxmox, autonomous; **high risk**, the wizard warns you first).
 4. **Link your account**: open the login URL, paste the code and accept the prompts. Your container now appears as a session in claude.ai/code.
 
 Full guide, including firewall and Proxmox token: [docs/INSTALL.md](docs/INSTALL.md).
@@ -81,6 +81,7 @@ Two independent choices per container:
 |---|---|
 | **sandbox** *(default)* | Isolated: no sudo, no `ssh`, Claude asks before acting. Only reaches what you grant. |
 | **full** | Free inside the container: sudo, install, download and connect without prompts. The CT is disposable; your firewall is the limit. |
+| **fullauto** | **No restrictions, no confirmations.** Everything in `full`, plus bypass-permissions mode, a `root@pam` API token (and optional root SSH on the Proxmox host) and no blocked API paths. For people who accept the risk of full autonomy: use snapshots and a tight firewall. |
 
 | Proxmox access | What Claude can do with the API |
 |---|---|
@@ -105,6 +106,7 @@ Snapshot before risky tasks (`pct snapshot`), roll back with `pct rollback`, bui
 - The Proxmox token belongs to a separate user: in `sandbox` Claude **cannot read it**, only call `pve-api`, which validates method and path and logs every call to `audit.log`.
 - Managed Claude Code permissions (not editable from the session); bypass-permissions mode disabled by default, available temporarily with `aioc bypass on 30`.
 - `aioc lockdown` stops the service and removes the token and sudo from the CT instantly.
+- **FULL AUTO** removes every guard rail by design: a wrong instruction can destroy VMs, data or your network. Add machines later with `aioc ssh-add`; admin passwords are used once and never stored.
 - **Important**: in `full`, Claude is root inside the container. The real limits are the Proxmox firewall and the token role, not Claude's own rules. Read [docs/SECURITY.md](docs/SECURITY.md) before opening it to your network.
 
 ## Persistent instructions and memory
@@ -113,7 +115,7 @@ The installer creates `/home/claude/memory/INSTRUCTIONS.md` (your rules; edit th
 
 ## Commands
 
-`aioc <command>`: `install · reconfigure · link · relink · start · stop · restart · logs · status · lockdown · unlock · pve-cmds · pve-revoke · memory · backup · restore · refresh · bypass on|off · update · uninstall`. Details in [docs/COMMANDS.md](docs/COMMANDS.md).
+`aioc <command>`: `install · reconfigure · link · relink · start · stop · restart · logs · status · lockdown · unlock · pve-cmds · pve-revoke · memory · backup · restore · refresh · ssh-add · bypass on|off · update · uninstall`. Details in [docs/COMMANDS.md](docs/COMMANDS.md).
 
 ## Project status
 

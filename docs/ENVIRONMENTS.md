@@ -12,6 +12,8 @@ The core idea: **one container per trust zone, and containers are disposable.** 
 | `cb-recon` | sandbox | readonly | Allow-list of hosts/ports on your LAN | Network documentation, audits, inventory, health checks. Read-only API token. |
 | `cb-ops` | sandbox | operator (or admin on a pool) | Narrow allow-list | Real maintenance: start/stop, snapshots, backups, changes — **with confirmations**, never bypass. |
 
+`fullauto` is deliberately not in this layout: it removes every restriction and gives a `root@pam` token. If you use it, give it its own CT, a restrictive firewall and fresh snapshots, and revoke its token when done.
+
 Start with one (`cb-sandbox`), add the others as you need them. Don't merge zones: a `full` container with LAN access *and* a write token is exactly the combination to avoid.
 
 Notes:

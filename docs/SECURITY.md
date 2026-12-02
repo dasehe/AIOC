@@ -21,6 +21,7 @@ Rule of thumb: **rely on the firewall and the token role, not on the model's goo
 
 - **sandbox** (default): no sudo, no `ssh`/`scp`, confirmations on, `pve-api` limited by your level. The token is unreadable by the `claude` user.
 - **full**: passwordless sudo and broad permissions. Claude is effectively root inside the CT and can read any secret stored there, including the Proxmox token. Use it for disposable labs, keep the firewall tight, and prefer Proxmox access `none` or `readonly`.
+- **fullauto**: no restrictions and no confirmations. Same as `full`, plus bypass-permissions mode, no managed rules, no blocked `pve-api` paths (consoles, `/access`, `execute`), a `root@pam` API token (privilege separation off) and optional root SSH on the Proxmox host. Only the CT firewall, your snapshots and backups stand between a mistake and its consequences. The audit log stays on.
 
 ## Proxmox access levels
 
@@ -39,6 +40,7 @@ The token uses *privilege separation*: its ACL is independent of the user's. Rev
 
 - **Prompt injection**: any text Claude reads (web pages, logs, files, repos) may try to steer it. Confirmations and a tight firewall limit the damage; do not run `full` with broad network access on untrusted inputs.
 - **Bypass mode** removes confirmations. It is forbidden by default; `aioc bypass on 30` enables it temporarily (auto-revert). While active, your firewall is the only control. In `full`, Claude has sudo and could re-enable it itself.
+- **FULL AUTO** by design has no guard rails: a wrong instruction or prompt injection can delete VMs and storage or change users and permissions in Proxmox. Use it only in a CT with a restrictive firewall, take snapshots/backups first, and revoke the token (`aioc pve-revoke`) when you stop using it. Passwords given to `aioc ssh-add` pass through the chat, so use accounts you can rotate.
 - **SSH keys**: if you enable them, the key lives in the CT and grants real access to the targets. Restrict it per target (`from=`, `command=`, `no-port-forwarding`).
 - **Transcripts**: with Remote Control, session transcripts are stored on Anthropic's servers under your account's data policy. Don't paste secrets into a session.
 - **Supply chain**: `install.sh` runs as root. Review it, pin a tag (`CB_REF=v0.1.0`), and enable 2FA on any account that can push to the repo you install from.

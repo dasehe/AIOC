@@ -52,12 +52,15 @@ The first and main question is the **mode**:
 |---|---|
 | **SANDBOX** | Claude works only inside the container. No Proxmox, no access to your machines, no `sudo`, no SSH. Local work is free; anything that can reach the network (downloads, package installs, web) **asks you first**. These are guard rails inside the CT; the real wall is the Proxmox firewall (section 6). |
 | **FULL** | Everything allowed: `sudo`, install, download, connect. The wizard then goes through three steps (below). |
+| **FULL AUTO** | **No restrictions and no confirmations**: everything in FULL, bypass-permissions mode, a `root@pam` API token and no blocked API paths. High risk: the wizard shows a warning you must accept (default *No*). See below. |
 
 **FULL, step 1: Proxmox of this CT.** Answer *Yes*, give the Proxmox host IP and choose the user name (default `claude`), the group (default `AI-Administrators`) and the permissions the group gets **if it has to be created** (default: maximum, full admin like root). Then type a Proxmox **admin login once** (e.g. `root@pam` + password). AIOC creates the user, the group (an existing group is never changed), an API token and an SSH key. Root is not used again and its password is never stored. Because the permissions live on the group, you can narrow them whenever you like in the Proxmox UI (*Datacenter → Permissions*), and Proxmox always enforces what the group has.
 
 **FULL, step 2: other machines over SSH.** For each machine give its IP, an **admin account + password** of that machine (used once, never stored) and the name of the user to create for Claude. AIOC creates that user, installs the CT's key and tests the login. **If the machine is a Proxmox**, AIOC detects it and also creates there the user, the group `AI-Administrators` and an API token (with its own certificate), so Claude manages it like the local one; permissions can be edited later in that host's UI.
 
 **FULL, step 3: link your account** (section 4).
+
+**FULL AUTO.** After accepting the warning there are two steps. *1/2 Proxmox*: give the Proxmox host IP and type the **root login (`root@pam`)** once; AIOC creates an API token for `root@pam` with privilege separation off (the same powers as root in Proxmox) and, if you accept, installs this CT's key for root on the host. The password is not stored. *2/2 Other machines*: same as FULL step 2, with passwordless sudo by default; on a Proxmox host it creates a `root@pam` token. You can skip it and add machines later from the session chat: Claude asks for the host, an admin user and its password and runs `aioc ssh-add`, which uses the password once and stores only the target. Revoke the Proxmox token with `aioc pve-revoke` (it never deletes `root@pam` itself).
 
 Everything else (security checkboxes, linking mode, other ways to give a Proxmox login) is under `aioc reconfigure`.
 
