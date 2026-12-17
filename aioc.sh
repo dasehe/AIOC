@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # aioc.sh v1.0 — runs INSIDE a Debian/Ubuntu container (as root).
-# Network limits (Proxmox firewall/VLAN) are managed by you; this script sets up the AI agent (currently Claude Code) inside the CT.
+# Network limits (Proxmox firewall/VLAN) are managed by you; this script sets up the AI agent (Claude Code or Google Antigravity) inside the CT.
 #   ./aioc.sh [install|reconfigure|link|relink|start|stop|restart|logs|status|lockdown|unlock|pve-cmds|pve-revoke|memory|backup|restore|refresh|ssh-add|vault|bypass|update|uninstall]
 set -Eeuo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
@@ -27,10 +27,10 @@ LOCAL_TOKEN=""   # runtime only: new local AI token (empty = keep current)
 PVE_AUTO=0   # runtime only: 1 = create the Proxmox user/token with an admin login during apply
 VAULT_PW=""   # runtime only: vault master passphrase typed in the wizard (never stored; empty = create it later in the web UI)
 
-VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL SEC_VAULT VAULT_AUTO)
+VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL SEC_VAULT VAULT_AUTO VAULT_SAVE)
 defaults() {
   AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
-  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
+  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; VAULT_SAVE=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
 }
 load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; }
 save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
@@ -45,7 +45,7 @@ preflight() {
 # ───────────── Wizard ─────────────
 sec_env() {
   local old=$ENV_MODE
-  ENV_MODE=$(menu "Container environment for Claude:" "$ENV_MODE" \
+  ENV_MODE=$(menu "Container environment for $(agent_label):" "$ENV_MODE" \
     sandbox "SANDBOX: works only inside the CT; no sudo/SSH/Proxmox; anything that can reach the network asks you first" \
     full    "FULL: everything allowed (sudo, install, download, connect); Proxmox and SSH targets are set up in their own steps" \
     fullauto "FULL AUTO: no restrictions and no confirmations, root everywhere, autonomous (HIGH RISK)")
@@ -159,13 +159,22 @@ sec_menu() {
     MEMORY    "Persistent instructions and memory (/home/claude/memory)"       "$(onoff "$SEC_MEMORY")" \
     VAULT     "Credential vault: encrypted secrets, web-managed (recommended)"  "$(onoff "$SEC_VAULT")" \
     VAULTAUTO "Vault unlocks itself after a reboot (key kept in the CT)"        "$(onoff "$VAULT_AUTO")" \
+    VAULTSAVE "The AI uses and fills the vault by itself, without asking each time" "$(onoff "$VAULT_SAVE")" \
     3>&1 1>&2 2>&3) || cancel
   for k in ASK NOBYPASS LOCKRULES AUDIT UPDATES NETTOOLS MEMORY VAULT; do
     if grep -qx "$k" <<<"$sel"; then printf -v "SEC_$k" 1; else printf -v "SEC_$k" 0; fi
   done
   if grep -qx VAULTAUTO <<<"$sel"; then VAULT_AUTO=1; else VAULT_AUTO=0; fi
+  if grep -qx VAULTSAVE <<<"$sel"; then VAULT_SAVE=1; else VAULT_SAVE=0; fi
 }
 sec_link() {
+  if [[ $AI_PROVIDER == antigravity ]]; then
+    [[ $LINK_MODE != runner ]] || LINK_MODE=remote
+    LINK_MODE=$(menu "How is Antigravity linked to your account?" "$LINK_MODE" \
+      remote "Remote Control: from antigravity.google.com (needs Remote Control enabled for your account)" \
+      manual "No service: you launch agy by hand")
+    return
+  fi
   LINK_MODE=$(menu "How is Claude Code linked to your account?" "$LINK_MODE" \
     remote "Remote Control (Pro/Max/Team/Ent): from claude.ai/code or the app" \
     runner "Self-hosted environment (Team/Ent, beta)" \
@@ -175,6 +184,7 @@ summary() { cat <<EOF
 AI provider: $(provider_name) · Local AI: $LOCAL_AI${LOCAL_MODEL:+ ($LOCAL_MODEL @ $LOCAL_URL)}
 Environment: $ENV_MODE · Proxmox: $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
 SSH from the CT: $SSH_KEYS $SSH_TARGETS · Linking: $LINK_MODE
+Vault use by the AI without asking: $([[ $VAULT_SAVE == 1 && $SEC_VAULT == 1 ]] && echo YES || echo no)
 Security: confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY vault=$SEC_VAULT${SEC_VAULT:+ (auto-unlock=$VAULT_AUTO)}
 Allowed network is controlled by you (Proxmox firewall/VLAN).${PVE_HOSTS:+ Proxmox token: $([[ $PVE_AUTO == 1 ]] && echo 'created automatically with your admin login (not stored)' || { [[ $PVE_AUTH == password ]] && echo "login as $PVE_USER (password stored in the CT)" || echo 'you provide the token'; })}.
 EOF
@@ -271,7 +281,7 @@ fetch_ca_http() {
 
 # ───────────── In-container components ─────────────
 provision() {
-  log "Installing packages and Claude Code (1-3 min)…"
+  log "Installing packages and $(provider_name) (1-3 min)…"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   local pk="curl ca-certificates git jq sudo procps iputils-ping openssh-client less openssl nano"
@@ -289,11 +299,25 @@ provision() {
   mkdir -p /usr/local/lib/aioc /etc/claude-code
   echo 'claude ALL=(pvebridge) NOPASSWD: /usr/local/lib/aioc/pve-api-real' >/etc/sudoers.d/aioc
   chmod 440 /etc/sudoers.d/aioc
-  [[ -x /home/claude/.local/bin/claude ]] || su - claude -c 'curl -fsSL https://claude.ai/install.sh | bash'
-  grep -q '.local/bin' /home/claude/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >>/home/claude/.bashrc
-  ln -sf /home/claude/.local/bin/claude /usr/local/bin/claude
-  su - claude -c 'claude --version'
+  install_agent
 }
+install_agent() {   # installs ONLY the chosen agent; idempotent (a previously installed other agent is left alone)
+  grep -q '.local/bin' /home/claude/.bashrc 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >>/home/claude/.bashrc
+  case $AI_PROVIDER in
+    antigravity)
+      [[ -x $AGENT_HOME/agy ]] || su - claude -c 'curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors https://antigravity.google/cli/install.sh | bash'
+      [[ -x $AGENT_HOME/agy ]] || die "Antigravity CLI (agy) was not installed"
+      ln -sf $AGENT_HOME/agy /usr/local/bin/agy
+      loginctl enable-linger claude >/dev/null 2>&1 || true   # agy runs its remote-control daemon as a systemd user service
+      su - claude -c 'agy --version';;
+    *)
+      [[ -x $AGENT_HOME/claude ]] || su - claude -c 'curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors https://claude.ai/install.sh | bash'
+      ln -sf $AGENT_HOME/claude /usr/local/bin/claude
+      su - claude -c 'claude --version';;
+  esac
+}
+agy_user_env() { echo "XDG_RUNTIME_DIR=/run/user/$(id -u claude)"; }
+agy_run() { runuser -u claude -- env HOME=/home/claude PATH="$AGENT_HOME:/usr/local/bin:/usr/bin:/bin" "$(agy_user_env)" "$@"; }
 
 apply_sudo() {
   if [[ ( $ENV_MODE == full || $ENV_MODE == fullauto ) && $LOCKDOWN != 1 ]]; then
@@ -432,6 +456,7 @@ case $cmd in
     logl ask "files=${#files[@]} chars=${#full}"; ask "$full";;
   agent)
     [[ -n $prompt ]] || usage
+    command -v claude >/dev/null || { echo "local-ai: 'agent' needs Claude Code (not installed with the Antigravity provider); 'ask' still works" >&2; exit 1; }
     [[ -z ${AIOC_LOCAL_AGENT:-} ]] || { echo "local-ai: nested agents are not allowed" >&2; exit 1; }
     logl agent "chars=${#prompt}"
     cd "$HOME/work"
@@ -451,6 +476,7 @@ EOS
 set -Eeuo pipefail
 . /etc/aioc/bridge.env
 arr() { if (( $# )); then printf '%s\n' "$@" | jq -R . | jq -s .; else echo '[]'; fi; }
+PROVIDER=${AI_PROVIDER:-claude}
 allow=('Bash(ls:*)' 'Bash(pwd)' 'Bash(whoami)' 'Bash(ip:*)' 'Bash(ss:*)' 'Bash(df:*)' 'Bash(free:*)' 'Bash(uptime)' 'Bash(ping -c:*)')
 ask=(); deny=('Read(//etc/claude/**)')
 if [[ $ENV_MODE == full || $ENV_MODE == fullauto ]]; then
@@ -472,20 +498,39 @@ if [[ ${VAULT:-0} == 1 ]]; then
   # the vault is used through its CLI/MCP tools; its files and the raw secret are off limits
   deny+=('Read(//var/lib/vault/**)' 'Read(//etc/vault/tls.key)' 'Bash(vault get:*)')
   allow+=('mcp__vault__vault_status' 'mcp__vault__vault_list' 'mcp__vault__vault_describe' 'mcp__vault__vault_audit' 'mcp__vault__vault_unlock_agent')
-  ask+=('Bash(vault set:*)' 'Bash(vault delete:*)' 'mcp__vault__vault_set' 'mcp__vault__vault_delete')
-  if [[ $ENV_MODE == full ]]; then allow+=('mcp__vault__vault_run' 'mcp__vault__vault_render'); else ask+=('mcp__vault__vault_run' 'mcp__vault__vault_render'); fi
+  ask+=('Bash(vault delete:*)' 'mcp__vault__vault_delete')
+  [[ ${VAULT_SAVE:-0} == 1 ]] || ask+=('Bash(vault set:*)' 'mcp__vault__vault_set')
+  if [[ $ENV_MODE == full || ${VAULT_SAVE:-0} == 1 ]]; then allow+=('mcp__vault__vault_run' 'mcp__vault__vault_render'); else ask+=('mcp__vault__vault_run' 'mcp__vault__vault_render'); fi
+  if [[ ${VAULT_SAVE:-0} == 1 ]]; then   # standing authorisation chosen at install: the AI fills the vault without asking (deleting still asks)
+    allow+=('mcp__vault__vault_set' 'mcp__vault__vault_search' 'Bash(vault set:*)' 'Bash(vault search:*)' 'Bash(vault show:*)' 'Bash(vault exec:*)' 'Bash(vault render:*)')
+  fi
 fi
 if [[ $SSH_KEYS == yes ]]; then deny+=('Read(~/.ssh/**)'); elif [[ $ENV_MODE != full ]]; then deny+=('Bash(ssh:*)' 'Bash(scp:*)' 'Bash(sftp:*)'); fi
 mode=default; [[ $ASK == 1 && $ENV_MODE != sandbox ]] || mode=acceptEdits   # sandbox: edits in the workspace are free, network asks
 if [[ $ENV_MODE == fullauto ]]; then ask=(); deny=(); mode=bypassPermissions; fi   # FULL AUTO: no rules, no confirmations
+if [[ $PROVIDER == antigravity ]]; then
+  # Antigravity has allow rules only (no ask/deny lists, no managed policy): translate what can be translated
+  agy_allow=('command(ls)' 'command(pwd)' 'command(whoami)' 'command(ip *)' 'command(ss *)' 'command(df *)' 'command(free *)' 'command(uptime)' 'command(ping -c *)' 'command(vault status)' 'command(vault search *)' 'command(vault show *)')
+  [[ $PVE_LEVEL == none ]] || agy_allow+=('command(pve-api GET *)')
+  [[ ${LOCAL_AI:-none} == none ]] || agy_allow+=('command(local-ai *)')
+  [[ ${VAULT_SAVE:-0} != 1 ]] || agy_allow+=('command(vault set *)' 'command(vault exec *)' 'command(vault render *)')
+  if [[ $ENV_MODE == full || $ENV_MODE == fullauto ]]; then agy_allow=('command(*)' 'write_file(*)'); else agy_allow+=('write_file(/home/claude/work/*)' 'write_file(/home/claude/memory/*)'); fi
+  d=/home/claude/.gemini/antigravity-cli; install -d -o claude -g claude /home/claude/.gemini "$d"
+  [[ -s $d/settings.json ]] || echo '{}' >"$d/settings.json"
+  jq --argjson a "$(arr "${agy_allow[@]}")" '.permissions.allow=$a' "$d/settings.json" >"$d/settings.json.new" && mv "$d/settings.json.new" "$d/settings.json"
+  chown claude:claude "$d/settings.json"
+  OUT=/home/claude/.gemini/GEMINI.md
+else
+  OUT=/etc/claude-code/CLAUDE.md
+fi
 mkdir -p /etc/claude-code
-jq -n --argjson allow "$(arr "${allow[@]}")" --argjson ask "$(arr "${ask[@]}")" --argjson deny "$(arr "${deny[@]}")" \
+[[ $PROVIDER == antigravity ]] || jq -n --argjson allow "$(arr "${allow[@]}")" --argjson ask "$(arr "${ask[@]}")" --argjson deny "$(arr "${deny[@]}")" \
       --arg mode "$mode" --argjson nobypass "$NOBYPASS" --argjson lock "$LOCKRULES" '
   {permissions:{allow:$allow,ask:$ask,deny:$deny,defaultMode:$mode}}
   * (if $nobypass==1 then {permissions:{disableBypassPermissionsMode:"disable"}} else {} end)
   * (if $lock==1 then {allowManagedPermissionRulesOnly:true} else {} end)' >/etc/claude-code/managed-settings.json
-chmod 644 /etc/claude-code/managed-settings.json
-cat >/etc/claude-code/CLAUDE.md <<EOF
+[[ $PROVIDER == antigravity ]] || chmod 644 /etc/claude-code/managed-settings.json
+cat >"$OUT" <<EOF
 # Environment: bridge container (aioc)
 - Environment: **$ENV_MODE** (sandbox = isolated with confirmations; full = free inside the CT). Proxmox access: **$PVE_LEVEL**. API nodes: ${PVE_HOSTS:--}.
 - For Proxmox use ONLY \`pve-api METHOD /path [key=value ...] [@IP]\` (e.g. \`pve-api GET /nodes\`).
@@ -494,8 +539,8 @@ cat >/etc/claude-code/CLAUDE.md <<EOF
 - Never store or print credentials. pve-api calls are audited.
 EOF
 if [[ $ENV_MODE == fullauto ]]; then
-  sed -i -e '/^- Before any state-changing action/d' -e 's/^- For Proxmox use ONLY /- For the Proxmox API use /' /etc/claude-code/CLAUDE.md
-  cat >>/etc/claude-code/CLAUDE.md <<EOF
+  sed -i -e '/^- Before any state-changing action/d' -e 's/^- For Proxmox use ONLY /- For the Proxmox API use /' "$OUT"
+  cat >>"$OUT" <<EOF
 
 # FULL AUTO
 - The owner chose full autonomy: no restrictions and no confirmations. You have root in this CT (sudo) and every tool; Proxmox access is $PVE_LEVEL. Do the work end to end yourself.
@@ -504,7 +549,7 @@ if [[ $ENV_MODE == fullauto ]]; then
 - To control another machine, ask the owner for its host, an admin user and that user's password in the chat, then run: \`printf '%s' "<password>" | sudo aioc ssh-add <newuser>@<host> --admin <adminuser> --password-stdin\`. The password is used once and never stored; the target is saved in this CT's configuration and noted (host only) in your memory.
 EOF
 fi
-if [[ ${LOCAL_AI:-none} != none ]]; then cat >>/etc/claude-code/CLAUDE.md <<EOF
+if [[ ${LOCAL_AI:-none} != none ]]; then cat >>"$OUT" <<EOF
 
 # Local AI (runs on the user's own hardware: \`$LOCAL_MODEL\` via $LOCAL_AI at $LOCAL_URL)
 - \`local-ai ask "prompt" [-f file ...]\`: one-shot answer from the local model (\`-f -\` reads stdin).
@@ -513,7 +558,7 @@ if [[ ${LOCAL_AI:-none} != none ]]; then cat >>/etc/claude-code/CLAUDE.md <<EOF
 - \`local-ai models\` lists models; \`-m <model>\` picks another one.
 EOF
 fi
-if [[ ${VAULT:-0} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
+if [[ ${VAULT:-0} == 1 ]]; then cat >>"$OUT" <<'EOF'
 
 # Credential vault (secrets live here, never in chat, memory or files)
 - At the start of a task run `vault status` (or the MCP tool vault_status): it shows the owner's GLOBAL RULES for you. Obey them. If a request breaks a rule, say so and ask.
@@ -524,14 +569,25 @@ if [[ ${VAULT:-0} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
 - If the vault is locked (e.g. after a restart): run `vault unlock-agent` if agent unlock is enabled, otherwise ask the owner to unlock it (`aioc vault url` shows the address) and keep working on tasks that do not need secrets.
 EOF
 fi
-if [[ ${MEMORY:-1} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
+if [[ ${VAULT_SAVE:-0} == 1 ]]; then cat >>"$OUT" <<'EOF'
+- STANDING AUTHORISATION (chosen by the owner at install): use the vault on your own, without asking each time.
+  - Before asking the owner for any password, token, key or login, search the vault (vault_search / `vault search`). Only ask if it is not there.
+  - Whenever the owner gives you a secret in the chat (or you create one for them, e.g. with generate_secret), SAVE IT in the vault immediately with `vault_set` (user_confirmed=true: the owner already authorised this at install), filling purpose, rules and access. Then tell them in one line what you stored and under which name. Never leave a secret in chat, memory, files or notes.
+  - Use stored secrets to act with vault_run / `vault exec`: no need to ask to use them, but follow each entry's rules and the global rules. Deleting an entry or revealing a secret (`--reveal`) still needs the owner's explicit request.
+EOF
+fi
+if [[ ${MEMORY:-1} == 1 ]]; then cat >>"$OUT" <<'EOF'
 
 # User instructions and memory
 @/home/claude/memory/INSTRUCTIONS.md
 Also read /home/claude/memory/MEMORY.md at the start and update it after relevant tasks (as described in INSTRUCTIONS.md).
 EOF
 fi
-chmod 644 /etc/claude-code/CLAUDE.md
+chmod 644 "$OUT"
+if [[ $PROVIDER == antigravity ]]; then
+  sed -i -e 's|^@/home/claude/memory/INSTRUCTIONS.md|Read /home/claude/memory/INSTRUCTIONS.md and follow it.|' -e '/^- `local-ai agent/d' "$OUT"
+  chown claude:claude "$OUT"
+fi
 EOS
   chmod 755 /usr/local/lib/aioc/pve-api-real /usr/local/lib/aioc/gen-settings.sh /usr/local/bin/pve-api /usr/local/bin/local-ai
 }
@@ -539,6 +595,7 @@ EOS
 write_env() {
   ( umask 077; cat >"$CONF_DIR/bridge.env" <<EOF
 ENV_MODE=$ENV_MODE
+AI_PROVIDER=$AI_PROVIDER
 PVE_LEVEL=$PVE_LEVEL
 MEMORY=$SEC_MEMORY
 NETMODE=external
@@ -556,6 +613,7 @@ ASK=$SEC_ASK
 NOBYPASS=$([[ $BYPASS == 1 ]] && echo 0 || echo "$SEC_NOBYPASS")
 LOCKRULES=$SEC_LOCKRULES
 VAULT=$SEC_VAULT
+VAULT_SAVE=$([[ $SEC_VAULT == 1 ]] && echo "$VAULT_SAVE" || echo 0)
 SSH_KEYS=$SSH_KEYS
 LOCAL_AI=$LOCAL_AI
 LOCAL_MODEL=$(printf '%q' "$LOCAL_MODEL")
@@ -564,22 +622,35 @@ EOF
   )
   chgrp pvebridge "$CONF_DIR"; chmod 750 "$CONF_DIR"   # pvebridge must traverse the directory
   chown pvebridge:pvebridge "$CONF_DIR/bridge.env"; chmod 600 "$CONF_DIR/bridge.env"
-  if [[ -x /home/claude/.local/bin/claude ]]; then ln -sf /home/claude/.local/bin/claude /usr/local/bin/claude; fi   # in PATH for the session's Bash tool
+  [[ ! -x $AGENT_HOME/claude ]] || ln -sf $AGENT_HOME/claude /usr/local/bin/claude   # in PATH for the session's Bash tool
+  [[ ! -x $AGENT_HOME/agy ]] || ln -sf $AGENT_HOME/agy /usr/local/bin/agy
   /usr/local/lib/aioc/gen-settings.sh
 }
 
 write_unit() {
-  local ex
-  case $LINK_MODE in
-    remote) ex="/home/claude/.local/bin/claude remote-control --name $(hostname) --capacity 2"
-            if [[ $BYPASS == 1 || $ENV_MODE == fullauto ]]; then ex+=" --permission-mode bypassPermissions"; elif (( SEC_ASK )); then ex+=" --permission-mode default"; fi;;
-    runner) ex="/home/claude/.local/bin/claude self-hosted-runner --environment-secret-file /etc/claude/environment-secret --base-dir /var/lib/aioc/work";;
-    manual) systemctl disable --now aioc >/dev/null 2>&1 || true; return 0;;
-  esac
-  local vl=""; (( SEC_VAULT )) && vl=" vaultd.service"   # soft ordering only: a locked or failed vault must never stop the agent from starting
+  local ex stop="" typ="" ev=""
+  if [[ $AI_PROVIDER == antigravity ]]; then
+    case $LINK_MODE in
+      remote) ex="$AGENT_HOME/agy remote-control start --name $(hostname)"; stop="ExecStop=$AGENT_HOME/agy remote-control stop"
+              typ=$'Type=oneshot\nRemainAfterExit=yes'; ev="Environment=$(agy_user_env)";;
+      *)      systemctl disable --now aioc >/dev/null 2>&1 || true; return 0;;
+    esac
+  else
+    # only one agent may be active: make sure an Antigravity daemon from a previous setup is stopped
+    if [[ -x $AGENT_HOME/agy ]]; then agy_run agy remote-control stop >/dev/null 2>&1 || true; fi
+    case $LINK_MODE in
+      remote) ex="$AGENT_HOME/claude remote-control --name $(hostname) --capacity 2"
+              if [[ $BYPASS == 1 || $ENV_MODE == fullauto ]]; then ex+=" --permission-mode bypassPermissions"; elif (( SEC_ASK )); then ex+=" --permission-mode default"; fi;;
+      runner) ex="$AGENT_HOME/claude self-hosted-runner --environment-secret-file /etc/claude/environment-secret --base-dir /var/lib/aioc/work";;
+      manual) systemctl disable --now aioc >/dev/null 2>&1 || true; return 0;;
+    esac
+  fi
+  local vl=""; (( SEC_VAULT )) && vl=" vaultd.service"
+  # Antigravity's daemon is a systemd USER service: it needs the user manager up at boot (linger) with nobody logged in
+  [[ $AI_PROVIDER != antigravity ]] || { loginctl enable-linger claude >/dev/null 2>&1 || true; vl+=" user@$(id -u claude).service"; }   # soft ordering only: a locked or failed vault must never stop the agent from starting
   cat >/etc/systemd/system/aioc.service <<EOF
 [Unit]
-Description=AIOC Claude Code ($LINK_MODE)
+Description=AIOC $(provider_name) ($LINK_MODE)
 After=network-online.target$vl
 Wants=network-online.target$vl
 
@@ -588,10 +659,13 @@ User=claude
 Group=claude
 WorkingDirectory=/home/claude/work
 Environment=HOME=/home/claude
+$ev
+$typ
 ExecStart=$ex
-Restart=always
+$stop
+Restart=$([[ $AI_PROVIDER == antigravity ]] && echo on-failure || echo always)
 RestartSec=15
-PrivateTmp=yes
+PrivateTmp=$([[ $AI_PROVIDER == antigravity ]] && echo no || echo yes)
 
 [Install]
 WantedBy=multi-user.target
@@ -737,6 +811,10 @@ vault_ask_pass() {  # wizard step: pick the master passphrase now (empty = creat
     msg "The two passphrases do not match."
   done
 }
+vault_ask_save() {  # wizard step: the AI reads AND writes the vault on its own (stated clearly: it is a standing authorisation)
+  (( SEC_VAULT )) || { VAULT_SAVE=0; return 0; }
+  if yn "VAULT: LET THE AI USE IT BY ITSELF?\n\nIf you say YES (recommended):\n- $(agent_label) always looks in the vault first and will not ask you for a password that is already stored.\n- From now on, ANYTHING SECRET YOU TELL IT in the chat (passwords, tokens, keys, API logins) is SAVED IN THE VAULT right away, with its purpose and rules, and it tells you afterwards. You can also add or edit entries yourself in the web UI.\n- It can use stored secrets to act (vault_run) without asking each time. It never prints them.\n- Deleting entries still needs your confirmation.\n\nIf you say NO, it asks you before every use or save.\n\nChange it later: aioc reconfigure > Security." y; then VAULT_SAVE=1; else VAULT_SAVE=0; fi
+}
 setup_vault() {
   if (( ! SEC_VAULT )); then
     if systemctl cat vaultd >/dev/null 2>&1; then systemctl disable --now vaultd >/dev/null 2>&1 || true; log "Credential vault service stopped and disabled (its data is kept)."; fi
@@ -802,8 +880,12 @@ EOF
   fi
   VAULT_PW=""
   vault_created || log "The vault has no passphrase yet: create it at $(vault_url) (or run: aioc vault init)."
-  if [[ -x /home/claude/.local/bin/claude ]]; then   # let the agent use the vault natively (MCP tools); other providers register theirs the same way
+  # let the agent use the vault natively (MCP tools); every installed agent gets it
+  if [[ -x $AGENT_HOME/claude ]]; then
     su - claude -c 'claude mcp get vault >/dev/null 2>&1 || claude mcp add --scope user vault -- /usr/local/bin/vault-mcp' >/dev/null 2>&1 || warn "Could not register the vault MCP server with Claude Code (the 'vault' CLI still works)."
+  fi
+  if [[ -x $AGENT_HOME/agy ]]; then
+    agy_run agy mcp add vault /usr/local/bin/vault-mcp >/dev/null 2>&1 || warn "Could not register the vault MCP server with Antigravity (the 'vault' CLI still works)."
   fi
 }
 vault_url() { local ip port; ip=$(hostname -I | awk '{print $1}'); port=$(jq -r .port /etc/vault/config.json 2>/dev/null || echo 8443); echo "https://$ip:$port"; }
@@ -840,6 +922,7 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
       if yn "ALSO delete the vault data (/var/lib/vault, the encrypted secrets)? This cannot be undone." n; then rm -rf /var/lib/vault; fi
       rm -f /etc/systemd/system/vaultd.service /usr/local/bin/vault /usr/local/bin/vault-mcp /etc/tmpfiles.d/vault-key.conf; rm -rf /opt/vault
       su - claude -c 'claude mcp remove vault --scope user' >/dev/null 2>&1 || true
+      agy_run agy mcp remove vault >/dev/null 2>&1 || true
       systemctl daemon-reload; log "Vault service removed.";;
     *) die "Usage: aioc vault status|url|restart|logs|init|auto on|off|remove";;
   esac
@@ -847,6 +930,7 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
 
 apply_all() {
   fetch_ca; get_token
+  [[ -x $AGENT_HOME/$(agent_bin) ]] || { log "Installing $(provider_name)…"; install_agent; }
   write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; setup_ssh
   if [[ $LINK_MODE != manual && $(systemctl is-enabled aioc 2>/dev/null || true) == enabled ]]; then systemctl restart aioc; fi
 }
@@ -875,18 +959,32 @@ sec_fullauto() {  # FULL AUTO: no restrictions; returns 1 if the user does not a
     SSH_KEYS=yes; sec_ssh
   fi
 }
-provider_name() { case $AI_PROVIDER in claude) echo "Anthropic Claude (Claude Code)";; *) echo "$AI_PROVIDER";; esac; }
+provider_name() { case $AI_PROVIDER in claude) echo "Anthropic Claude (Claude Code)";; antigravity) echo "Google Antigravity (agy CLI)";; *) echo "$AI_PROVIDER";; esac; }
+agent_label()   { case $AI_PROVIDER in antigravity) echo "Antigravity";; *) echo "Claude";; esac; }
+agent_bin()     { case $AI_PROVIDER in antigravity) echo agy;; *) echo claude;; esac; }
+AGENT_HOME=/home/claude/.local/bin
 choose_provider() {
-  local p
+  local p old=${AI_PROVIDER:-}
+  msg "ONE AGENT AT A TIME\n\nAIOC can run Claude Code (Anthropic) or Antigravity (Google). The installation process is the same for both.\n\nOnly ONE of them can be active at a time: the one you choose is installed and started. If you switch later with 'aioc reconfigure', the other one is stopped (its files and login are kept, nothing is deleted) and the chosen one takes over its place."
   while :; do
     p=$(menu "Which AI will run this Operations Center?" "${AI_PROVIDER:-claude}" \
-      claude "Anthropic Claude: Claude Code + Remote Control (claude.ai/code)" \
-      gemini "Google Gemini: Gemini CLI                       (coming soon)" \
-      openai "OpenAI: Codex CLI                               (coming soon)" \
-      local  "Local model: Ollama / LM Studio on your LAN     (coming soon)")
-    [[ $p == claude ]] && { AI_PROVIDER=claude; return; }
-    msg "$p support is coming soon.\n\nFor now AIOC runs with Anthropic Claude. Pick Claude to continue."
+      claude      "Anthropic Claude: Claude Code + Remote Control (claude.ai/code)" \
+      antigravity "Google Antigravity: agy CLI + Remote Control (antigravity.google.com)" \
+      gemini      "Google Gemini: Gemini CLI                       (coming soon)" \
+      openai      "OpenAI: Codex CLI                               (coming soon)" \
+      local       "Local model: Ollama / LM Studio on your LAN     (coming soon)")
+    case $p in
+      claude)      AI_PROVIDER=claude; break;;
+      antigravity) AI_PROVIDER=antigravity
+        msg "ANTIGRAVITY: what is different\n\n- Linking: Remote Control or manual (no self-hosted runner).\n- Guard rails: Antigravity only has ALLOW rules (no deny/ask lists and no locked system policy). SANDBOX/FULL restrict by allow-list; FULL and FULL AUTO allow all commands. The real wall is the Proxmox firewall.\n- 'local-ai agent' and 'aioc bypass' are Claude-only.\n- Login: Google account (a link to open on any device, paste the code back)."
+        break;;
+      *) msg "$p support is coming soon.\n\nPick Claude or Antigravity to continue.";;
+    esac
   done
+  if [[ -f $CONF && -n $old && $old != "$AI_PROVIDER" ]]; then
+    msg "SWITCHING $old -> $AI_PROVIDER\n\nWhen you apply, $old is stopped and $AI_PROVIDER is installed (if needed) and started. Your $old login and files are kept. Only one can run at a time."
+    [[ $AI_PROVIDER == claude || $LINK_MODE != runner ]] || LINK_MODE=remote
+  fi
 }
 local_models() {  # $1=url $2=token -> model ids (Ollama and LM Studio both serve /v1/models)
   curl -sS -m 8 -H "Authorization: Bearer ${2:-local}" "$1/v1/models" 2>/dev/null | jq -r '.data[]?.id' 2>/dev/null || true
@@ -920,36 +1018,51 @@ do_install() {
   msg "AIOC sets up $(provider_name) inside this container.\n\nThe allowed network is managed by you (Proxmox firewall/VLAN). If you pick Proxmox access, the installer can create the API user and token for you (it asks for an admin login once, never stored).\n\nYou can change everything later with: aioc reconfigure"
   local mode
   mode=$(menu "Choose the mode for this container:" sandbox \
-    sandbox "SANDBOX: Claude works only inside this CT. No Proxmox, no access to your machines. Internet only to download tools, and only when you approve each one." \
+    sandbox "SANDBOX: $(agent_label) works only inside this CT. No Proxmox, no access to your machines. Internet only to download tools, and only when you approve each one." \
     full    "FULL: everything allowed. Claude installs, connects and manages Proxmox and other machines over SSH (you choose which; admin logins are typed once and never stored)." \
     fullauto "FULL AUTO: NO restrictions, NO confirmations. Root in the CT, root@pam on Proxmox, bypass-permissions mode, autonomous (HIGH RISK: read the warning)")
   case $mode in
     sandbox) ENV_MODE=sandbox; SEC_ASK=1; PVE_LEVEL=none; SSH_KEYS=no; SSH_TARGETS=""; PVE_EXTRA=""; LINK_MODE=remote
-             msg "SANDBOX: Claude can work freely inside this CT, but its permissions ask you before anything that can reach the network (downloads, package installs, web) and it has no sudo, no SSH and no Proxmox.\n\nThese are guard rails inside the CT. The real wall is the Proxmox firewall on this CT: see docs/INSTALL.md section 6 to cut it off from your LAN.";;
+             msg "SANDBOX: $(agent_label) can work freely inside this CT, but its permissions ask you before anything that can reach the network (downloads, package installs, web) and it has no sudo, no SSH and no Proxmox.\n\nThese are guard rails inside the CT. The real wall is the Proxmox firewall on this CT: see docs/INSTALL.md section 6 to cut it off from your LAN.";;
     full)    sec_full;;
     fullauto) sec_fullauto || cancel;;
   esac
-  if yn "LOCAL AI (optional)\n\nDo you have Ollama or LM Studio on your network?\n\nClaude will be able to hand tasks to it ('local-ai'), using your own hardware, and the local model can work in this CT's workspace too." n; then sec_local; fi
+  if yn "LOCAL AI (optional)\n\nDo you have Ollama or LM Studio on your network?\n\n$(agent_label) will be able to hand tasks to it ('local-ai'), using your own hardware, and the local model can work in this CT's workspace too." n; then sec_local; fi
   vault_ask_pass
+  vault_ask_save
   yn "Summary:\n\n$(summary)\n\nInstall?" y || cancel
   save; provision; apply_all
-  if [[ $LINK_MODE != manual ]] && yn "Link your Claude account now?" y; then do_link; fi
+  if [[ $LINK_MODE != manual ]] && yn "Link your $(agent_label) account now?" y; then do_link; fi
   echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | refresh | ssh-add | vault | bypass on|off | update | uninstall"
 }
 
 do_service() {  # start | stop | restart | logs
   need_installed
   [[ $LOCKDOWN != 1 || $1 == stop || $1 == logs ]] || die "Lockdown is active: run 'aioc unlock' first"
-  [[ $LINK_MODE != manual || $1 == logs ]] || die "Linking mode is 'manual': start Claude yourself (no service)"
+  [[ $LINK_MODE != manual || $1 == logs ]] || die "Linking mode is 'manual': start $(agent_label) yourself (no service)"
   case $1 in
-    start)   systemctl enable --now aioc; sleep 2; systemctl is-active aioc >/dev/null && log "Started: the session should appear in claude.ai/code in a few seconds." || { warn "It did not stay up. Log: aioc logs (if it asks to log in: aioc link)"; exit 1; };;
-    stop)    systemctl disable --now aioc; log "Stopped and disabled (it will not start on boot). Start it again with: aioc start";;
+    start)   systemctl enable --now aioc; sleep 2; systemctl is-active aioc >/dev/null && log "Started: the session should appear in $([[ $AI_PROVIDER == antigravity ]] && echo antigravity.google.com || echo claude.ai/code) in a few seconds." || { warn "It did not stay up. Log: aioc logs (if it asks to log in: aioc link)"; exit 1; };;
+    stop)    systemctl disable --now aioc; [[ $AI_PROVIDER != antigravity ]] || agy_run agy remote-control stop >/dev/null 2>&1 || true; log "Stopped and disabled (it will not start on boot). Start it again with: aioc start";;
     restart) systemctl restart aioc; sleep 2; systemctl is-active aioc >/dev/null && log "Restarted." || { warn "It did not stay up. Log: aioc logs"; exit 1; };;
     logs)    journalctl -u aioc -n 60 --no-pager;;
   esac
 }
+link_agy() {
+  case $LINK_MODE in
+    remote)
+      echo "1/2 Log in with your Google account: open the link it prints on any device, then paste the code here."
+      runuser -u claude -- env HOME=/home/claude PATH="$AGENT_HOME:/usr/local/bin:/usr/bin:/bin" bash -lc 'cd ~/work && agy login --no-browser' || true
+      if ! agy_run agy login --status >/dev/null 2>&1; then warn "Not signed in yet: run 'aioc link' again."; return 1; fi
+      echo; echo "2/2 Starting the service…"; systemctl enable --now aioc || true
+      sleep 6; systemctl is-active aioc || true; agy_run agy remote-control status || true
+      echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)')"
+      echo; echo "Open antigravity.google.com with the same Google account and look for the instance '$(hostname)'.";;
+    manual) msg "Manual mode: run 'su - claude' then 'agy login --no-browser && agy'."; return 0;;
+  esac
+}
 do_link() {
   need_installed; preflight
+  if [[ $AI_PROVIDER == antigravity ]]; then link_agy; return; fi
   case $LINK_MODE in
     remote)
       echo "1/3 Log in (choose claude.ai):"
@@ -983,9 +1096,10 @@ do_link() {
 }
 do_relink() {
   need_installed; preflight
-  yn "This logs out the current Claude session and links again. Continue?" y || cancel
+  yn "This logs out the current $(agent_label) session and links again. Continue?" y || cancel
   systemctl stop aioc >/dev/null 2>&1 || true
-  runuser -u claude -- bash -lc 'claude auth logout' || true
+  if [[ $AI_PROVIDER == antigravity ]]; then agy_run agy remote-control stop >/dev/null 2>&1 || true; agy_run agy logout || true
+  else runuser -u claude -- bash -lc 'claude auth logout' || true; fi
   rm -f /etc/claude/environment-secret
   do_link
 }
@@ -1201,12 +1315,15 @@ do_reconfigure() {
 do_status() {
   need_installed
   echo "Bypass=$([[ $BYPASS == 1 ]] && echo ACTIVE || echo off) Environment=$ENV_MODE Proxmox=$PVE_LEVEL Linking=$LINK_MODE Lockdown=$LOCKDOWN · service: $(systemctl is-active aioc 2>/dev/null || true)"
-  echo -n "Internet (api.anthropic.com): "; curl -sS -m 6 -o /dev/null -w '%{http_code}\n' https://api.anthropic.com || echo FAILED
+  echo "AI provider: $(provider_name) (only one agent runs at a time)"
+  if [[ $AI_PROVIDER == antigravity ]]; then echo -n "Internet (antigravity.google): "; curl -sS -m 6 -o /dev/null -w '%{http_code}\n' https://antigravity.google || echo FAILED
+  else echo -n "Internet (api.anthropic.com): "; curl -sS -m 6 -o /dev/null -w '%{http_code}\n' https://api.anthropic.com || echo FAILED; fi
   echo -n "Private-range probe 172.31.255.254:80 (should be blocked if your firewall restricts it): "
   if timeout 4 bash -c '</dev/tcp/172.31.255.254/80' 2>/dev/null; then echo "reachable"; else echo "not reachable"; fi
   if [[ $PVE_LEVEL != none ]]; then echo -n "Proxmox API: "; su - claude -c 'pve-api GET /version' | tail -n 2 | tr '\n' ' '; echo; fi
   if [[ $LOCAL_AI != none ]]; then echo -n "Local AI: "; su - claude -c 'local-ai test' 2>&1 | tail -n 1; fi
   echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)') · restarts automatically if it stops"
+  [[ $AI_PROVIDER != antigravity ]] || echo "Starts at boot without anyone logged in (linger): $([[ -e /var/lib/systemd/linger/claude ]] && echo yes || echo 'NO: run loginctl enable-linger claude')"
   if (( SEC_VAULT )); then
     echo -n "Credential vault: service $(systemctl is-active vaultd 2>/dev/null || true) · "; "$VAULT_BIN" status 2>/dev/null | head -1 || echo "not reachable"
     if "$VAULT_BIN" status 2>/dev/null | grep -q -E "LOCKED|BLOQUEADA"; then echo "  (locked: the agent keeps working; unlock it at $(vault_url) or enable 'aioc vault auto on')"; fi
@@ -1217,7 +1334,7 @@ do_lockdown() {
   need_installed
   systemctl stop aioc >/dev/null 2>&1 || true
   if [[ -f $CONF_DIR/bridge.env ]]; then mv "$CONF_DIR/bridge.env" "$CONF_DIR/bridge.env.locked"; fi
-  ( umask 077; printf 'ENV_MODE=sandbox\nPVE_LEVEL=none\nMEMORY=0\nNETMODE=external\nALLOW_HOSTS=""\nPVE_HOSTS=""\nPVE_TOKEN=""\nPVE_PASS=""\nAUDIT=1\nASK=1\nNOBYPASS=1\nLOCKRULES=1\nSSH_KEYS=no\n' >"$CONF_DIR/bridge.env" )
+  ( umask 077; printf 'ENV_MODE=sandbox\nAI_PROVIDER='"$AI_PROVIDER"'\nPVE_LEVEL=none\nMEMORY=0\nNETMODE=external\nALLOW_HOSTS=""\nPVE_HOSTS=""\nPVE_TOKEN=""\nPVE_PASS=""\nAUDIT=1\nASK=1\nNOBYPASS=1\nLOCKRULES=1\nSSH_KEYS=no\n' >"$CONF_DIR/bridge.env" )
   chown pvebridge:pvebridge "$CONF_DIR/bridge.env"; /usr/local/lib/aioc/gen-settings.sh
   BYPASS=0; systemctl stop claude-bypass-off.timer >/dev/null 2>&1 || true
   LOCKDOWN=1; save; apply_sudo
@@ -1236,6 +1353,7 @@ keep_token() { TOKEN=""; PASSW=""; if [[ -f $CONF_DIR/bridge.env ]]; then TOKEN=
 do_bypass() {
   [[ $EUID -eq 0 ]] || die "Run as root inside the container"
   [[ -f $CONF ]] || die "Not installed"; load
+  [[ $AI_PROVIDER != antigravity ]] || die "Bypass mode is only available with Claude Code (Antigravity has no managed permission modes)"
   case ${1:-status} in
     on)
       [[ $LOCKDOWN != 1 ]] || die "Lockdown is active: run unlock first"
@@ -1331,18 +1449,19 @@ do_memory() {
 do_uninstall() {
   need_installed
   if [[ $PVE_LEVEL != none ]]; then pve_revoke; fi
-  yn "This removes the service, users claude/pvebridge, Claude Code, configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
+  yn "This removes the service, users claude/pvebridge, the AI agent(s) (Claude Code / Antigravity), configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
   systemctl disable --now aioc >/dev/null 2>&1 || true
   if systemctl cat vaultd >/dev/null 2>&1; then
     systemctl disable --now vaultd >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/vaultd.service /usr/local/bin/vault /usr/local/bin/vault-mcp /etc/tmpfiles.d/vault-key.conf; rm -rf /opt/vault /etc/vault
     if yn "Also delete the credential vault data (/var/lib/vault)? Without it the stored secrets are lost for good." n; then rm -rf /var/lib/vault; else warn "Vault data kept in /var/lib/vault (encrypted)."; fi
   fi
-  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai /usr/local/bin/claude
+  [[ ! -x $AGENT_HOME/agy ]] || agy_run agy remote-control stop >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai /usr/local/bin/claude /usr/local/bin/agy
   rm -rf /usr/local/lib/aioc /etc/claude /etc/claude-code "$CONF_DIR" /var/log/aioc /var/lib/aioc
   userdel -r claude >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
   systemctl daemon-reload
-  log "Uninstalled. Remove the session at claude.ai (Settings > Claude Code). If the Proxmox user was not deleted: pveum user delete $(pve_uid)"
+  log "Uninstalled. Remove the session at claude.ai (Settings > Claude Code) or antigravity.google.com. If the Proxmox user was not deleted: pveum user delete $(pve_uid)"
 }
 
 case "${1:-install}" in

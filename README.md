@@ -11,11 +11,16 @@ You decide what each container can reach. When something goes wrong you roll it 
 | Provider | Agent | Status |
 |---|---|---|
 | **Anthropic Claude** | [Claude Code](https://code.claude.com) + Remote Control, driven from [claude.ai/code](https://claude.ai/code) | ✅ Available |
+| **Google Antigravity** | [Antigravity CLI](https://antigravity.google) (`agy`) + Remote Control, driven from antigravity.google.com | ✅ Available (new, see note) |
 | Google Gemini | Gemini CLI | 🔜 Coming soon |
 | OpenAI | Codex CLI | 🔜 Coming soon |
 | Local (Ollama / LM Studio) | Helper for Claude: `local-ai` hands tasks to a model on your own hardware, which can also work in the CT workspace | ✅ Available (as helper) · standalone 🔜 |
 
-The wizard asks which provider to use; today only Claude can be selected. The rest of this documentation describes the Claude flow.
+The wizard asks which provider to use. The process is the same for both Claude and Antigravity, and **only one of them can be active at a time**: the chosen one is installed and started. Switching later with `aioc reconfigure` stops the other one (its files and login are kept, nothing is deleted).
+
+Antigravity notes: it only has *allow* rules (no deny/ask lists and no locked system policy), so the Proxmox firewall is the real wall; linking is Remote Control or manual (no self-hosted runner); `local-ai agent` and `aioc bypass` are Claude-only; login is a Google account (open the link on any device, paste the code). The rest of this documentation describes the Claude flow.
+
+**Vault use by the AI.** During install you are asked whether the AI may use the vault on its own (default yes, recommended): it searches the vault before asking you for any secret, **saves anything secret you tell it in the chat** into the vault right away (and tells you), and uses stored secrets without asking each time. Deleting entries still needs your confirmation. Change it any time in `aioc reconfigure` > Security.
 
 ---
 
