@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # aioc.sh v1.0 — runs INSIDE a Debian/Ubuntu container (as root).
 # Network limits (Proxmox firewall/VLAN) are managed by you; this script sets up the AI agent (currently Claude Code) inside the CT.
-#   ./aioc.sh [install|reconfigure|link|relink|start|stop|restart|logs|status|lockdown|unlock|pve-cmds|pve-revoke|memory|backup|restore|refresh|ssh-add|bypass|update|uninstall]
+#   ./aioc.sh [install|reconfigure|link|relink|start|stop|restart|logs|status|lockdown|unlock|pve-cmds|pve-revoke|memory|backup|restore|refresh|ssh-add|vault|bypass|update|uninstall]
 set -Eeuo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
@@ -25,11 +25,12 @@ PASSW=""; PVE_ADMIN_U=""; PVE_ADMIN_P=""
 declare -A SSH_PW=() SSH_ADM=() SSH_APW=() SSH_SUDO=()   # runtime only (never stored): passwords used once to install/create the SSH access
 LOCAL_TOKEN=""   # runtime only: new local AI token (empty = keep current)
 PVE_AUTO=0   # runtime only: 1 = create the Proxmox user/token with an admin login during apply
+VAULT_PW=""   # runtime only: vault master passphrase typed in the wizard (never stored; empty = create it later in the web UI)
 
-VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL)
+VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL SEC_VAULT VAULT_AUTO)
 defaults() {
   AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
-  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
+  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
 }
 load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; }
 save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
@@ -148,7 +149,7 @@ sec_ssh() {
 sec_menu() {
   local sel k
   sel=$(whiptail --title "$TITLE" --separate-output --checklist \
-    "Security (ticked = on). Defaults are the recommended ones." 22 90 7 \
+    "Security (ticked = on). Defaults are the recommended ones." 24 90 9 \
     ASK       "Claude asks for confirmation before acting"                         "$(onoff "$SEC_ASK")" \
     NOBYPASS  "Forbid 'bypass permissions' mode"                            "$(onoff "$SEC_NOBYPASS")" \
     LOCKRULES "Managed permission rules only (ignore local 'always allow')"  "$(onoff "$SEC_LOCKRULES")" \
@@ -156,10 +157,13 @@ sec_menu() {
     UPDATES   "Automatic security updates"                         "$(onoff "$SEC_UPDATES")" \
     NETTOOLS  "Network tools (nmap, dig, nc, traceroute)"                  "$(onoff "$SEC_NETTOOLS")" \
     MEMORY    "Persistent instructions and memory (/home/claude/memory)"       "$(onoff "$SEC_MEMORY")" \
+    VAULT     "Credential vault: encrypted secrets, web-managed (recommended)"  "$(onoff "$SEC_VAULT")" \
+    VAULTAUTO "Vault unlocks itself after a reboot (key kept in the CT)"        "$(onoff "$VAULT_AUTO")" \
     3>&1 1>&2 2>&3) || cancel
-  for k in ASK NOBYPASS LOCKRULES AUDIT UPDATES NETTOOLS MEMORY; do
+  for k in ASK NOBYPASS LOCKRULES AUDIT UPDATES NETTOOLS MEMORY VAULT; do
     if grep -qx "$k" <<<"$sel"; then printf -v "SEC_$k" 1; else printf -v "SEC_$k" 0; fi
   done
+  if grep -qx VAULTAUTO <<<"$sel"; then VAULT_AUTO=1; else VAULT_AUTO=0; fi
 }
 sec_link() {
   LINK_MODE=$(menu "How is Claude Code linked to your account?" "$LINK_MODE" \
@@ -171,7 +175,7 @@ summary() { cat <<EOF
 AI provider: $(provider_name) · Local AI: $LOCAL_AI${LOCAL_MODEL:+ ($LOCAL_MODEL @ $LOCAL_URL)}
 Environment: $ENV_MODE · Proxmox: $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
 SSH from the CT: $SSH_KEYS $SSH_TARGETS · Linking: $LINK_MODE
-Security: confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY
+Security: confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY vault=$SEC_VAULT${SEC_VAULT:+ (auto-unlock=$VAULT_AUTO)}
 Allowed network is controlled by you (Proxmox firewall/VLAN).${PVE_HOSTS:+ Proxmox token: $([[ $PVE_AUTO == 1 ]] && echo 'created automatically with your admin login (not stored)' || { [[ $PVE_AUTH == password ]] && echo "login as $PVE_USER (password stored in the CT)" || echo 'you provide the token'; })}.
 EOF
 }
@@ -273,6 +277,7 @@ provision() {
   local pk="curl ca-certificates git jq sudo procps iputils-ping openssh-client less openssl nano"
   (( SEC_NETTOOLS )) && pk+=" nmap dnsutils netcat-openbsd traceroute"
   (( SEC_UPDATES ))  && pk+=" unattended-upgrades"
+  (( SEC_VAULT ))    && pk+=" python3 python3-cryptography"
   # shellcheck disable=SC2086
   apt-get install -y --no-install-recommends $pk
   id claude    &>/dev/null || useradd -m -s /bin/bash claude
@@ -463,6 +468,13 @@ case $PVE_LEVEL in
   admin)    allow+=('Bash(pve-api GET:*)'); ask+=('Bash(pve-api POST:*)' 'Bash(pve-api PUT:*)' 'Bash(pve-api DELETE:*)');;
 esac
 if [[ ${LOCAL_AI:-none} != none ]]; then allow+=('Bash(local-ai:*)'); fi
+if [[ ${VAULT:-0} == 1 ]]; then
+  # the vault is used through its CLI/MCP tools; its files and the raw secret are off limits
+  deny+=('Read(//var/lib/vault/**)' 'Read(//etc/vault/tls.key)' 'Bash(vault get:*)')
+  allow+=('mcp__vault__vault_status' 'mcp__vault__vault_list' 'mcp__vault__vault_describe' 'mcp__vault__vault_audit' 'mcp__vault__vault_unlock_agent')
+  ask+=('Bash(vault set:*)' 'Bash(vault delete:*)' 'mcp__vault__vault_set' 'mcp__vault__vault_delete')
+  if [[ $ENV_MODE == full ]]; then allow+=('mcp__vault__vault_run' 'mcp__vault__vault_render'); else ask+=('mcp__vault__vault_run' 'mcp__vault__vault_render'); fi
+fi
 if [[ $SSH_KEYS == yes ]]; then deny+=('Read(~/.ssh/**)'); elif [[ $ENV_MODE != full ]]; then deny+=('Bash(ssh:*)' 'Bash(scp:*)' 'Bash(sftp:*)'); fi
 mode=default; [[ $ASK == 1 && $ENV_MODE != sandbox ]] || mode=acceptEdits   # sandbox: edits in the workspace are free, network asks
 if [[ $ENV_MODE == fullauto ]]; then ask=(); deny=(); mode=bypassPermissions; fi   # FULL AUTO: no rules, no confirmations
@@ -501,6 +513,17 @@ if [[ ${LOCAL_AI:-none} != none ]]; then cat >>/etc/claude-code/CLAUDE.md <<EOF
 - \`local-ai models\` lists models; \`-m <model>\` picks another one.
 EOF
 fi
+if [[ ${VAULT:-0} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
+
+# Credential vault (secrets live here, never in chat, memory or files)
+- At the start of a task run `vault status` (or the MCP tool vault_status): it shows the owner's GLOBAL RULES for you. Obey them. If a request breaks a rule, say so and ask.
+- Find the right credential by meaning, not by guessing: `vault search <words>` / vault_search (e.g. "router", "proxmox backup"), then `vault show <name>` / vault_describe. Each entry says what it is for (purpose), what you may and must never do with it (rules), and how to reach it (access). Follow the rules of the entry.
+- Example, "help me open a port on my router": search the router entry, read its purpose/rules/access, check the global rules, then act with `vault exec -e PW=router/admin -- <command>` (or vault_run). Tell the owner what you will change before you change it when the rules ask for it, and report what you did.
+- Never print, log or paste a secret and do not use `vault get --reveal` unless the owner asks. Inject it with `vault exec -e VAR=name#field -- command`, `vault render template /run/...`, or vault_run / vault_render.
+- You may create, change and delete entries when the owner asks in plain language: `vault set` / `vault delete` (vault_set / vault_delete) need the owner's explicit confirmation in the conversation, passed in --user-confirmed / user_confirmed. Record what you learn about a device (how its API works, what each credential is for) in `access` / `purpose` (never secrets). Prefer generate_secret over inventing passwords.
+- If the vault is locked (e.g. after a restart): run `vault unlock-agent` if agent unlock is enabled, otherwise ask the owner to unlock it (`aioc vault url` shows the address) and keep working on tasks that do not need secrets.
+EOF
+fi
 if [[ ${MEMORY:-1} == 1 ]]; then cat >>/etc/claude-code/CLAUDE.md <<'EOF'
 
 # User instructions and memory
@@ -532,6 +555,7 @@ AUDIT=$SEC_AUDIT
 ASK=$SEC_ASK
 NOBYPASS=$([[ $BYPASS == 1 ]] && echo 0 || echo "$SEC_NOBYPASS")
 LOCKRULES=$SEC_LOCKRULES
+VAULT=$SEC_VAULT
 SSH_KEYS=$SSH_KEYS
 LOCAL_AI=$LOCAL_AI
 LOCAL_MODEL=$(printf '%q' "$LOCAL_MODEL")
@@ -552,11 +576,12 @@ write_unit() {
     runner) ex="/home/claude/.local/bin/claude self-hosted-runner --environment-secret-file /etc/claude/environment-secret --base-dir /var/lib/aioc/work";;
     manual) systemctl disable --now aioc >/dev/null 2>&1 || true; return 0;;
   esac
+  local vl=""; (( SEC_VAULT )) && vl=" vaultd.service"   # soft ordering only: a locked or failed vault must never stop the agent from starting
   cat >/etc/systemd/system/aioc.service <<EOF
 [Unit]
 Description=AIOC Claude Code ($LINK_MODE)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target$vl
+Wants=network-online.target$vl
 
 [Service]
 User=claude
@@ -689,9 +714,140 @@ write_local() {
   ( umask 077; printf 'LOCAL_AI=%s\nLOCAL_URL=%q\nLOCAL_MODEL=%q\nLOCAL_TOKEN=%q\n' "$LOCAL_AI" "$LOCAL_URL" "$LOCAL_MODEL" "${LOCAL_TOKEN:-${old:-local}}" >"$f" )
   chown claude:claude "$f"
 }
+# ───────────── Credential vault ─────────────
+# Encrypted secret store (vault/): web UI for the owner, CLI + MCP tools for the agent and services.
+# Nothing here ever stores the master passphrase: it is typed once, passed through a pipe and forgotten.
+VAULT_SRC=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/vault
+VAULT_BIN=/opt/vault/vault   # absolute path: PATH may not include /usr/local/bin in every root shell
+vault_created() { [[ -f /var/lib/vault/vault.enc ]]; }
+vault_nets() {  # networks allowed to reach the web UI: the CT's own subnets (edit /etc/vault/config.json to add VPN subnets)
+  ip -4 -o addr show scope global | awk '{print $4}' | python3 -c 'import sys,ipaddress,json; print(json.dumps(sorted({str(ipaddress.ip_interface(l.strip()).network) for l in sys.stdin if l.strip()})))'
+}
+vault_ask_pass() {  # wizard step: pick the master passphrase now (empty = create it later in the web UI)
+  (( SEC_VAULT )) || return 0
+  vault_created && return 0
+  local a b
+  msg "CREDENTIAL VAULT\n\nNext you choose the master passphrase of the vault (12+ characters).\n\n- It is asked once and never stored.\n- If you lose it, the stored secrets cannot be recovered.\n- Leave it empty to create it later in the web UI (aioc vault url)."
+  while :; do
+    a=$(pass "Master passphrase (12+ characters, empty = later):") || return 0
+    [[ -n $a ]] || { VAULT_PW=""; return 0; }
+    (( ${#a} >= 12 )) || { msg "The passphrase must be at least 12 characters."; continue; }
+    b=$(pass "Repeat the passphrase:") || return 0
+    [[ $a == "$b" ]] && { VAULT_PW=$a; return 0; }
+    msg "The two passphrases do not match."
+  done
+}
+setup_vault() {
+  if (( ! SEC_VAULT )); then
+    if systemctl cat vaultd >/dev/null 2>&1; then systemctl disable --now vaultd >/dev/null 2>&1 || true; log "Credential vault service stopped and disabled (its data is kept)."; fi
+    return 0
+  fi
+  [[ -f $VAULT_SRC/vaultd.py ]] || { warn "vault/ is missing from the repo: credential vault skipped"; return 0; }
+  log "Setting up the credential vault…"
+  id vault &>/dev/null || useradd -r -M -d /var/lib/vault -s /usr/sbin/nologin vault
+  usermod -aG claude vault
+  install -d -m 755 /opt/vault /opt/vault/web /opt/vault/i18n /opt/vault/host /etc/vault
+  install -m 755 "$VAULT_SRC"/vaultd.py "$VAULT_SRC"/vault "$VAULT_SRC"/vault-mcp "$VAULT_SRC"/vaultclient.py /opt/vault/
+  install -m 644 "$VAULT_SRC"/web/* /opt/vault/web/
+  install -m 644 "$VAULT_SRC"/i18n/* /opt/vault/i18n/
+  install -m 755 "$VAULT_SRC"/host/vault-host.sh /opt/vault/host/
+  ln -sf /opt/vault/vault /usr/local/bin/vault; ln -sf /opt/vault/vault-mcp /usr/local/bin/vault-mcp
+  install -d -m 700 -o vault -g vault /var/lib/vault
+  if [[ ! -f /etc/vault/tls.crt ]]; then
+    local san ip; san="DNS:$(hostname),DNS:localhost"
+    for ip in $(hostname -I); do san+=",IP:$ip"; done
+    openssl req -x509 -newkey rsa:3072 -nodes -keyout /etc/vault/tls.key -out /etc/vault/tls.crt -days 3650 -subj "/CN=$(hostname)" -addext "subjectAltName=$san" 2>/dev/null
+    chown vault:vault /etc/vault/tls.key; chmod 600 /etc/vault/tls.key; chmod 644 /etc/vault/tls.crt
+  fi
+  if [[ ! -f /etc/vault/config.json ]]; then   # created once: later runs keep your edits (language, allowed networks, port)
+    jq -n --argjson nets "$(vault_nets)" --arg lang "${LANG%%_*}" '{bind:"0.0.0.0",port:8443,allow:$nets,cert:"/etc/vault/tls.crt",key:"/etc/vault/tls.key",
+       data:"/var/lib/vault",socket:"/run/vault/vault.sock",socket_group:"claude",agent_user:"claude",web:"/opt/vault/web",session_minutes:30,lang:(if $lang=="es" then "es" else "en" end)}' >/etc/vault/config.json
+    chmod 644 /etc/vault/config.json
+  fi
+  echo 'd /run/vault-key 0750 vault vault -' >/etc/tmpfiles.d/vault-key.conf; systemd-tmpfiles --create /etc/tmpfiles.d/vault-key.conf
+  cat >/etc/systemd/system/vaultd.service <<'EOF'
+[Unit]
+Description=AIOC credential vault
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vault
+Group=vault
+ExecStart=/usr/bin/python3 -I /opt/vault/vaultd.py
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=vault
+RuntimeDirectoryMode=0755
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vault /run/vault-key
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload; systemctl enable vaultd >/dev/null 2>&1; systemctl restart vaultd
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -S /run/vault/vault.sock ]] && break; sleep 1; done
+  if ! vault_created && [[ -n $VAULT_PW ]]; then
+    local mode=no; (( VAULT_AUTO )) && mode=local
+    if printf '%s' "$VAULT_PW" | /opt/vault/vault init --agent-unlock "$mode" --uids "$(id -u claude)"; then log "Vault created (agent unlock: $mode)."; else warn "Could not create the vault now: create it in the web UI ('aioc vault url')."; fi
+  fi
+  VAULT_PW=""
+  vault_created || log "The vault has no passphrase yet: create it at $(vault_url) (or run: aioc vault init)."
+  if [[ -x /home/claude/.local/bin/claude ]]; then   # let the agent use the vault natively (MCP tools); other providers register theirs the same way
+    su - claude -c 'claude mcp get vault >/dev/null 2>&1 || claude mcp add --scope user vault -- /usr/local/bin/vault-mcp' >/dev/null 2>&1 || warn "Could not register the vault MCP server with Claude Code (the 'vault' CLI still works)."
+  fi
+}
+vault_url() { local ip port; ip=$(hostname -I | awk '{print $1}'); port=$(jq -r .port /etc/vault/config.json 2>/dev/null || echo 8443); echo "https://$ip:$port"; }
+do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
+  need_installed
+  (( SEC_VAULT )) || [[ ${1:-} == remove ]] || die "The credential vault is disabled (aioc reconfigure > Security)."
+  case ${1:-status} in
+    status)
+      echo "Service: $(systemctl is-active vaultd 2>/dev/null || true) · enabled at boot: $(systemctl is-enabled vaultd 2>/dev/null || echo no)"
+      "$VAULT_BIN" status || true
+      echo "Web UI: $(vault_url)"
+      echo "Certificate fingerprint (check it on your first visit): $(openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)"
+      ;;
+    url) echo "$(vault_url)"; openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | sed 's/^/SHA-256 /; s/sha256 Fingerprint=//';;
+    restart) systemctl restart vaultd; sleep 1; systemctl is-active vaultd;;
+    logs) journalctl -u vaultd -n 60 --no-pager;;
+    init)
+      vault_created && die "The vault already exists."
+      preflight; local a b
+      a=$(pass "Master passphrase (12+ characters, asked once, never stored):") || cancel
+      b=$(pass "Repeat the passphrase:") || cancel
+      [[ $a == "$b" && ${#a} -ge 12 ]] || die "The passphrases differ or are shorter than 12 characters."
+      printf '%s' "$a" | "$VAULT_BIN" init --agent-unlock "$([[ $VAULT_AUTO == 1 ]] && echo local || echo no)" --uids "$(id -u claude)";;
+    auto)
+      case ${2:-} in
+        on|off) preflight; local a; a=$(pass "Master passphrase (to confirm):") || cancel
+                printf '%s' "$a" | "$VAULT_BIN" agent "$([[ $2 == on ]] && echo enable || echo disable)" --uids "$(id -u claude)"
+                VAULT_AUTO=$([[ $2 == on ]] && echo 1 || echo 0); save;;
+        *) die "Usage: aioc vault auto on|off";;
+      esac;;
+    remove)
+      yn "Stop the vault service?\n\nIts data in /var/lib/vault is kept unless you delete it in the next question." n || cancel
+      systemctl disable --now vaultd >/dev/null 2>&1 || true
+      if yn "ALSO delete the vault data (/var/lib/vault, the encrypted secrets)? This cannot be undone." n; then rm -rf /var/lib/vault; fi
+      rm -f /etc/systemd/system/vaultd.service /usr/local/bin/vault /usr/local/bin/vault-mcp /etc/tmpfiles.d/vault-key.conf; rm -rf /opt/vault
+      su - claude -c 'claude mcp remove vault --scope user' >/dev/null 2>&1 || true
+      systemctl daemon-reload; log "Vault service removed.";;
+    *) die "Usage: aioc vault status|url|restart|logs|init|auto on|off|remove";;
+  esac
+}
+
 apply_all() {
   fetch_ca; get_token
-  write_scripts; write_local; write_env; apply_sudo; write_memory; write_unit; setup_ssh
+  write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; setup_ssh
   if [[ $LINK_MODE != manual && $(systemctl is-enabled aioc 2>/dev/null || true) == enabled ]]; then systemctl restart aioc; fi
 }
 
@@ -774,10 +930,11 @@ do_install() {
     fullauto) sec_fullauto || cancel;;
   esac
   if yn "LOCAL AI (optional)\n\nDo you have Ollama or LM Studio on your network?\n\nClaude will be able to hand tasks to it ('local-ai'), using your own hardware, and the local model can work in this CT's workspace too." n; then sec_local; fi
+  vault_ask_pass
   yn "Summary:\n\n$(summary)\n\nInstall?" y || cancel
   save; provision; apply_all
   if [[ $LINK_MODE != manual ]] && yn "Link your Claude account now?" y; then do_link; fi
-  echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | refresh | ssh-add | bypass on|off | update | uninstall"
+  echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | refresh | ssh-add | vault | bypass on|off | update | uninstall"
 }
 
 do_service() {  # start | stop | restart | logs
@@ -1036,6 +1193,7 @@ do_reconfigure() {
       link "Linking mode (other account: 'relink')" apply "APPLY and exit" quit "Exit without applying")
     case $c in ai) choose_provider;; local) sec_local;; env) sec_env;; pve) sec_pve;; ssh) sec_ssh;; sec) sec_menu;; link) sec_link;; apply) break;; quit) exit 0;; esac
   done
+  vault_ask_pass
   yn "This will be applied:\n\n$(summary)\n\nConfirm?" y || cancel
   save; apply_all
   log "Reconfigured. If you changed the linking mode, run: aioc link"
@@ -1048,6 +1206,11 @@ do_status() {
   if timeout 4 bash -c '</dev/tcp/172.31.255.254/80' 2>/dev/null; then echo "reachable"; else echo "not reachable"; fi
   if [[ $PVE_LEVEL != none ]]; then echo -n "Proxmox API: "; su - claude -c 'pve-api GET /version' | tail -n 2 | tr '\n' ' '; echo; fi
   if [[ $LOCAL_AI != none ]]; then echo -n "Local AI: "; su - claude -c 'local-ai test' 2>&1 | tail -n 1; fi
+  echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)') · restarts automatically if it stops"
+  if (( SEC_VAULT )); then
+    echo -n "Credential vault: service $(systemctl is-active vaultd 2>/dev/null || true) · "; "$VAULT_BIN" status 2>/dev/null | head -1 || echo "not reachable"
+    if "$VAULT_BIN" status 2>/dev/null | grep -q -E "LOCKED|BLOQUEADA"; then echo "  (locked: the agent keeps working; unlock it at $(vault_url) or enable 'aioc vault auto on')"; fi
+  fi
   echo "Last API calls:"; tail -n 5 /var/log/aioc/audit.log 2>/dev/null || echo "(no records)"
 }
 do_lockdown() {
@@ -1129,7 +1292,7 @@ do_sshadd() {  # aioc ssh-add NEWUSER@HOST [--admin USER] [--no-sudo] --password
   fi
 }
 do_refresh() {
-  need_installed; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; write_unit; restart_if_enabled
+  need_installed; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; restart_if_enabled
   log "Scripts and configuration re-applied (your settings and memory are untouched)."
 }
 do_update() {
@@ -1140,15 +1303,23 @@ do_update() {
 do_backup() {
   need_installed
   local out=${1:-/root/aioc-backup-$(date +%F).tgz}
-  ( umask 077; tar -czf "$out" -C / --ignore-failed-read home/claude/memory home/claude/work 2>/dev/null ) || true
+  local extra=""; [[ -f /var/lib/vault/vault.enc ]] && extra="var/lib/vault/vault.enc"   # encrypted: useless without the passphrase; the agent-unlock key is NOT included
+  ( umask 077; tar -czf "$out" -C / --ignore-failed-read home/claude/memory home/claude/work $extra 2>/dev/null ) || true
   chmod 600 "$out"
-  log "Backup written to $out (memory + workspace; no token or login). Copy it out of the CT, e.g.: pct pull <CTID> $out ./"
+  log "Backup written to $out (memory + workspace${extra:+ + encrypted vault}; no token or login). Copy it out of the CT, e.g.: pct pull <CTID> $out ./"
 }
 do_restore() {
   [[ -n ${1:-} && -f $1 ]] || die "Usage: aioc restore <backup.tgz>"
   need_installed
   yn "Restore memory and workspace from $1? Existing files with the same name are overwritten." y || cancel
   tar -xzf "$1" -C / home/claude/memory home/claude/work
+  if tar -tzf "$1" var/lib/vault/vault.enc >/dev/null 2>&1; then
+    if [[ ! -f /var/lib/vault/vault.enc ]]; then
+      install -d -m 700 -o vault -g vault /var/lib/vault 2>/dev/null || install -d -m 700 /var/lib/vault
+      tar -xzf "$1" -C / var/lib/vault/vault.enc; chown -R vault:vault /var/lib/vault 2>/dev/null || true
+      log "Encrypted vault restored: unlock it with your master passphrase (agent unlock must be enabled again: 'aioc vault auto on')."
+    else warn "A vault already exists here: the one in the backup was not restored."; fi
+  fi
   chown -R claude:claude /home/claude/memory /home/claude/work
   log "Restored. Settings are not part of the backup: use 'aioc reconfigure' and 'aioc link' on this container."
 }
@@ -1162,6 +1333,11 @@ do_uninstall() {
   if [[ $PVE_LEVEL != none ]]; then pve_revoke; fi
   yn "This removes the service, users claude/pvebridge, Claude Code, configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
   systemctl disable --now aioc >/dev/null 2>&1 || true
+  if systemctl cat vaultd >/dev/null 2>&1; then
+    systemctl disable --now vaultd >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/vaultd.service /usr/local/bin/vault /usr/local/bin/vault-mcp /etc/tmpfiles.d/vault-key.conf; rm -rf /opt/vault /etc/vault
+    if yn "Also delete the credential vault data (/var/lib/vault)? Without it the stored secrets are lost for good." n; then rm -rf /var/lib/vault; else warn "Vault data kept in /var/lib/vault (encrypted)."; fi
+  fi
   rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai /usr/local/bin/claude
   rm -rf /usr/local/lib/aioc /etc/claude /etc/claude-code "$CONF_DIR" /var/log/aioc /var/lib/aioc
   userdel -r claude >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
@@ -1171,6 +1347,6 @@ do_uninstall() {
 
 case "${1:-install}" in
   install) do_install;; reconfigure) do_reconfigure;; link) do_link;; relink) do_relink;;
-  status) do_status;; lockdown) do_lockdown;; unlock) do_unlock;; pve-cmds) do_pvecmds;; pve-revoke) need_installed; pve_revoke;; start|stop|restart|logs) do_service "$1";; memory) do_memory;; backup) shift; do_backup "$@";; restore) shift; do_restore "$@";; refresh) do_refresh;; ssh-add) shift; do_sshadd "$@";; update) do_update;; bypass) shift; do_bypass "$@";; uninstall) do_uninstall;;
+  status) do_status;; lockdown) do_lockdown;; unlock) do_unlock;; pve-cmds) do_pvecmds;; pve-revoke) need_installed; pve_revoke;; start|stop|restart|logs) do_service "$1";; vault) shift; do_vault "$@";; memory) do_memory;; backup) shift; do_backup "$@";; restore) shift; do_restore "$@";; refresh) do_refresh;; ssh-add) shift; do_sshadd "$@";; update) do_update;; bypass) shift; do_bypass "$@";; uninstall) do_uninstall;;
   *) sed -n '2,4p' "$0"; exit 1;;
 esac

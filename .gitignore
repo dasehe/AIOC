@@ -3,3 +3,5 @@
 *.pem
 *.key
 source.conf
+__pycache__/
+*.pyc

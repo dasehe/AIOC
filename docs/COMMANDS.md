@@ -21,7 +21,8 @@
 | `update` | Pull the latest version of the repo and re-apply the configuration (keeps your settings and memory). |
 | `refresh` | Re-apply scripts/config from the current files, no download. |
 | `ssh-add NEWUSER@HOST [--admin USER] [--no-sudo] --password-stdin` | Add an SSH target without the wizard (run as root, e.g. `printf '%s' "$PW" \| sudo aioc ssh-add claude@10.0.0.5 --admin root --password-stdin`). Logs in once as the admin account to create the user, install this CT's key (and passwordless sudo unless `--no-sudo`), then saves the target. The password is read from stdin, used once and never stored. On a Proxmox host in FULL AUTO it creates a `root@pam` API token. |
-| `uninstall` | Remove service, users, Claude Code, configuration **and memory**. |
+| `vault [status\|url\|restart\|logs\|init\|auto on\|off\|remove]` | Credential vault: state and web address, create it, turn *unlock after reboot* on/off, remove. See [VAULT.md](VAULT.md). |
+| `uninstall` | Remove service, users, Claude Code, configuration **and memory** (asks separately about the vault data). |
 
 Environment variables for `install.sh`: `CB_REPO` (owner/repo), `CB_REF` (branch/tag/commit), `CB_HOST`, `CB_URL`, `GH_TOKEN` (private repos).
 
@@ -38,6 +39,7 @@ Environment variables for `install.sh`: `CB_REPO` (owner/repo), `CB_REF` (branch
 | `/home/claude/memory/INSTRUCTIONS.md` | **Your** rules for Claude (edit freely). |
 | `/home/claude/memory/MEMORY.md` | Notes Claude keeps between sessions. |
 | `/home/claude/work/` | Claude's working directory (included in `backup`). |
+| `/opt/vault/`, `/etc/vault/`, `/var/lib/vault/` | Credential vault: program, config + certificate, encrypted data and audit log ([VAULT.md](VAULT.md)). |
 | `/var/log/aioc/audit.log` | Every `pve-api` call (time, node, method, path, parameter names). |
 | `aioc.service` | systemd unit that keeps the Remote Control server running. |
 
@@ -51,6 +53,19 @@ local-ai agent "write tests for ~/work/tool.py and run them"
 ```
 
 Config: `/home/claude/.config/aioc/local.env` (0600). Log: `/home/claude/.local/state/aioc/local-ai.log` (metadata only).
+
+## `vault` (secrets for the agent and services)
+
+```
+vault status | search <words> | list | show <name>
+vault exec -e VAR=name#field -- command        # inject a secret, never print it
+vault render template /run/svc/conf            # fill {{vault:name#field}}
+vault set <name> [--purpose ..] [--rules ..] [--access ..] --secret-stdin --user-confirmed "owner's words"
+vault delete <name> --user-confirmed "..."     # (writes need the owner's confirmation)
+vault unlock-agent | audit | init | agent enable|disable   # init/agent: root only
+```
+
+MCP server for any agent: `/usr/local/bin/vault-mcp`. Full guide: [VAULT.md](VAULT.md).
 
 ## `pve-api` (what Claude uses for Proxmox)
 

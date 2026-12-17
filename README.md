@@ -32,6 +32,10 @@ The wizard asks which provider to use; today only Claude can be selected. The re
 
 Typical uses: test scripts and tools in a throwaway lab, audit your Proxmox with a read-only token, scan and document your network, run maintenance with confirmations, let Claude build and trial things you would never run on a production host.
 
+## Credential vault (secure by default)
+
+Passwords, tokens and keys never go into chats, memory or plain files. AIOC installs an **encrypted vault**: you set one master passphrase in the wizard and manage entries from a web page or just by talking to the agent. The agent finds the right credential by meaning ("help me open a port on my router"), reads what it is for and your rules for it, uses it **without seeing it**, and asks you before it saves or deletes anything. It survives reboots (the agent reconnects by itself; the vault can unlock itself or wait for you). Works with any agent that can run a shell command or speak MCP. See **[docs/VAULT.md](docs/VAULT.md)**.
+
 ## The idea: one container per trust zone
 
 Containers are cheap. Instead of one powerful box, run several small ones, each with its own firewall rules and token:
@@ -115,7 +119,7 @@ The installer creates `/home/claude/memory/INSTRUCTIONS.md` (your rules; edit th
 
 ## Commands
 
-`aioc <command>`: `install · reconfigure · link · relink · start · stop · restart · logs · status · lockdown · unlock · pve-cmds · pve-revoke · memory · backup · restore · refresh · ssh-add · bypass on|off · update · uninstall`. Details in [docs/COMMANDS.md](docs/COMMANDS.md).
+`aioc <command>`: `install · vault · reconfigure · link · relink · start · stop · restart · logs · status · lockdown · unlock · pve-cmds · pve-revoke · memory · backup · restore · refresh · ssh-add · bypass on|off · update · uninstall`. Details in [docs/COMMANDS.md](docs/COMMANDS.md).
 
 ## Project status
 
@@ -125,6 +129,7 @@ The installer creates `/home/claude/memory/INSTRUCTIONS.md` (your rules; edit th
 
 - [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md): designing your ops center — container layouts, templates, rebuilds
 - [docs/INSTALL.md](docs/INSTALL.md): step-by-step install, firewall and Proxmox token
+- [docs/VAULT.md](docs/VAULT.md): credential vault — encrypted secrets for the agent and your services, managed from the web or in plain language
 - [docs/SECURITY.md](docs/SECURITY.md): security model and best practices
 - [docs/COMMANDS.md](docs/COMMANDS.md): commands, paths and files
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): common problems

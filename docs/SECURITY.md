@@ -11,6 +11,7 @@ aioc gives an AI agent a place to run commands and, optionally, access to your P
 | **Token role / ACL** | Proxmox (`pveum`) | **Hard boundary** for what the API allows, whatever the model tries. |
 | **`pve-api` wrapper** | Separate Linux user inside the CT | Strong in `sandbox` (the model cannot read the token). Defence in depth: method/path allow-list, audit log. **Not a boundary in `full`** (sudo can read it). |
 | **Claude Code permissions** | Managed settings (`/etc/claude-code/managed-settings.json`) | Guard rails and confirmations. Useful, but not a security boundary on their own. |
+| **Credential vault** | Separate `vault` user, encrypted at rest, per-user policy | Strong in `sandbox` (the agent user cannot read the data). In `full`/`fullauto` the agent is root in the CT, so treat the policy as a guard rail. See [VAULT.md](VAULT.md). |
 | **Instructions / memory** | `CLAUDE.md` + your files | Guidance only. |
 
 **Protect what must not be touched.** With `admin` level on `/`, Claude could delete any VM/CT, including its own container. Scope the ACL to a pool, and enable *Options → Protection* on the AIOC container and on critical VMs (it blocks removal and disk destruction in Proxmox).
@@ -35,6 +36,10 @@ Rule of thumb: **rely on the firewall and the token role, not on the model's goo
 If you choose *existing user + password* instead, the password is kept in `/etc/aioc/bridge.env` (mode 600, owner `pvebridge`) and the user keeps whatever permissions you gave it: prefer a token, which can be revoked on its own.
 
 The token uses *privilege separation*: its ACL is independent of the user's. Revoke it any time with `aioc pve-revoke` (or `pveum user delete claude-<hostname>@pve`).
+
+## Secrets
+
+Keep secrets in the credential vault ([VAULT.md](VAULT.md)), not in chats, memory or files: the agent injects them into commands without printing them, and your rules (purpose, allowed actions, forbidden commands, global rules) travel with each credential. The master passphrase is never stored; with *unlock after reboot* a key stays in the CT, so a copy of the disk or a snapshot can open the vault: turn that off (or use the Proxmox-host key mode) if that matters more than unattended restarts.
 
 ## Known risks
 

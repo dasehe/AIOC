@@ -64,7 +64,7 @@ The first and main question is the **mode**:
 
 Everything else (security checkboxes, linking mode, other ways to give a Proxmox login) is under `aioc reconfigure`.
 
-Security options available there: confirm before acting, forbid bypass mode, managed permission rules only, audit log, automatic security updates, network tools, and persistent memory.
+Security options available there: confirm before acting, forbid bypass mode, managed permission rules only, audit log, automatic security updates, network tools, and persistent memory, and the credential vault (on by default; the wizard asks for its master passphrase and whether it unlocks itself after a reboot, see [VAULT.md](VAULT.md)).
 
 ## 4. Link your Claude account
 

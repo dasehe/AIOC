@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""vault-mcp: MCP (Model Context Protocol) server over stdio for the credential vault.
+
+Any MCP-capable agent (Claude Code, Gemini CLI, Codex, Antigravity, ...) can use the vault through these tools.
+Design rules: there is NO tool that returns a secret value. Secrets are injected into commands (`vault_run`) or
+files (`vault_render`) and any copy of them found in the output is redacted. Writes need the owner's confirmation.
+"""
+import json, os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import vaultclient as vc
+
+PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MAX_OUT = 20000
+TOOLS = [
+    {"name": "vault_status", "description": "Show whether the credential vault is created/locked and which access this agent has.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "vault_search", "description": "Find entries by meaning: words are matched against name, purpose, tags, host, notes and access notes (e.g. 'router', 'proxmox backup'). "
+     "Use it to discover which credential fits a task such as 'open a port on my router'. Returns metadata only.",
+     "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "vault_list", "description": "List vault entries (name, group, user, host, whether a secret is stored). Never returns secret values.",
+     "inputSchema": {"type": "object", "properties": {"group": {"type": "string"}}}},
+    {"name": "vault_describe", "description": "Show one entry's metadata (user, host, url, tags, notes). Never returns the secret.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"name": "vault_run", "description": "Run a command (argv list, no shell unless you pass sh -c) with secrets injected as environment variables. "
+     "env maps VAR to 'entry-name' or 'entry-name#field' (field: secret, username, host, url, notes; default secret). "
+     "Copies of injected values are redacted from the output. Use this instead of ever handling passwords yourself.",
+     "inputSchema": {"type": "object", "properties": {"command": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                     "env": {"type": "object", "additionalProperties": {"type": "string"}}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 600},
+                     "stdin": {"type": "string"}}, "required": ["command"]}},
+    {"name": "vault_render", "description": "Fill {{vault:name#field}} placeholders of a template file and write the result with mode 600. "
+     "Destination must be under /run or /dev/shm (memory) unless allow_disk is true.",
+     "inputSchema": {"type": "object", "properties": {"template_path": {"type": "string"}, "dest": {"type": "string"}, "allow_disk": {"type": "boolean"}},
+                     "required": ["template_path", "dest"]}},
+    {"name": "vault_set", "description": "Create or update an entry. REQUIRES the owner's explicit confirmation in the conversation: pass their words in user_confirmed. "
+     "Use generate_secret to create a random password without ever seeing it. Never put a secret you were not given for this purpose.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "group": {"type": "string"}, "kind": {"type": "string", "enum": ["password", "ssh", "api", "note"]},
+                     "username": {"type": "string"}, "host": {"type": "string"}, "url": {"type": "string"}, "notes": {"type": "string"},
+                     "tags": {"type": "array", "items": {"type": "string"}},
+                     "purpose": {"type": "string", "description": "What this credential is for"}, "rules": {"type": "string", "description": "What the agent may / must never do with it"},
+                     "access": {"type": "string", "description": "How to reach/operate the device (endpoints, login method) - no secrets"},
+                     "related": {"type": "array", "items": {"type": "string"}}, "allow_cmds": {"type": "array", "items": {"type": "string"}}, "deny_cmds": {"type": "array", "items": {"type": "string"}},
+                     "secret": {"type": "string"}, "generate_secret": {"type": "boolean"},
+                     "user_confirmed": {"type": "string", "description": "The owner's confirmation, quoted"}}, "required": ["name", "user_confirmed"]}},
+    {"name": "vault_delete", "description": "Delete an entry. REQUIRES the owner's explicit confirmation (quoted in user_confirmed).",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "user_confirmed": {"type": "string"}}, "required": ["name", "user_confirmed"]}},
+    {"name": "vault_unlock_agent", "description": "Unlock the vault with the service-held key, only if the owner enabled agent unlock and this user is authorised.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "vault_audit", "description": "Recent vault audit log (who did what; never values).",
+     "inputSchema": {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 200}}}},
+]
+
+
+def text(s, err=False):
+    return {"content": [{"type": "text", "text": s}], "isError": bool(err)}
+
+
+def redact(s, secrets):
+    for v in secrets:
+        if v and len(v) >= 4:
+            s = s.replace(v, "***")
+    return s
+
+
+def t_status(a):
+    st = vc.status()
+    out = ["created: %s · unlocked: %s" % (st["exists"], st["unlocked"])]
+    if st["unlocked"]:
+        w = vc.request("GET", "/api/whoami")
+        out.append("this agent = %s · read: %s · write: %s" % (w["principal"], ", ".join(w["read"]), w["write"]))
+        if w.get("global_rules"):
+            out.append("OWNER'S GLOBAL RULES (obey them):\n" + w["global_rules"])
+    else:
+        out.append("The vault is locked: ask the owner to unlock it in the web UI (or call vault_unlock_agent if agent unlock is enabled).")
+    return text("\n".join(out))
+
+
+def t_search(a):
+    import urllib.parse
+    items = vc.request("GET", "/api/search?q=" + urllib.parse.quote(a["query"]))
+    return text("\n".join("%s | group=%s | %s" % (i["name"], i["group"], i["purpose"] or i["host"] or i["url"]) for i in items) or "(no matches)")
+
+
+def t_list(a):
+    items = vc.request("GET", "/api/entries")
+    if a.get("group"):
+        items = [i for i in items if i["group"] == a["group"]]
+    return text("\n".join("%s | group=%s | kind=%s | user=%s | host=%s | secret=%s" % (i["name"], i["group"], i["kind"], i["username"], i["host"] or i["url"],
+                                                                                "yes" if i["has_secret"] else "EMPTY") for i in items) or "(no entries)")
+
+
+def t_describe(a):
+    e = vc.request("GET", "/api/entry?name=" + a["name"])
+    e["secret"] = "(stored, not shown)" if e.pop("has_secret") else "(empty)"
+    return text(json.dumps(e, indent=1, ensure_ascii=False))
+
+
+def t_run(a):
+    cmd = a["command"]
+    env = dict(os.environ)
+    secrets = []
+    for var, ref in (a.get("env") or {}).items():
+        if not var.replace("_", "").isalnum() or var[0].isdigit():
+            return text("invalid environment variable name: " + var, True)
+        v = vc.resolve(ref if ref.startswith("vault://") else "vault://" + ref, cmd=os.path.basename(cmd[0]))
+        env[var] = v
+        secrets.append(v)
+    try:
+        r = subprocess.run(cmd, env=env, input=a.get("stdin"), capture_output=True, text=True, timeout=a.get("timeout_s", 120))
+    except subprocess.TimeoutExpired:
+        return text("timeout", True)
+    except OSError as e:
+        return text("cannot run the command: %s" % e, True)
+    body = redact("exit code: %d\n--- stdout ---\n%s\n--- stderr ---\n%s" % (r.returncode, r.stdout, r.stderr), secrets)
+    if len(body) > MAX_OUT:
+        body = body[:MAX_OUT] + "\n…(truncated)"
+    return text(body, r.returncode != 0)
+
+
+def t_render(a):
+    dst = a["dest"]
+    if not a.get("allow_disk") and not os.path.realpath(os.path.dirname(dst) or ".").startswith(("/run/", "/dev/shm")):
+        return text("destination must be in memory (/run or /dev/shm); pass allow_disk=true to accept disk", True)
+    out = vc.resolve_text(open(a["template_path"]).read(), cmd="mcp-render")
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(out)
+    os.chmod(dst, 0o600)
+    return text("written %s (mode 600)" % dst)
+
+
+def t_set(a):
+    body = {k: a[k] for k in ("name", "group", "kind", "username", "host", "url", "notes", "tags", "purpose", "rules", "access", "related", "allow_cmds", "deny_cmds", "secret", "user_confirmed") if k in a}
+    if a.get("generate_secret"):
+        body["secret"] = vc.request("GET", "/api/genpass?len=24")["value"]
+    e = vc.request("POST", "/api/entry", body)
+    return text("saved %s (secret: %s)" % (e["name"], "yes" if e["has_secret"] else "empty"))
+
+
+def t_delete(a):
+    import urllib.parse
+    vc.request("DELETE", "/api/entry?name=%s&user_confirmed=%s" % (a["name"], urllib.parse.quote(a["user_confirmed"])))
+    return text("deleted " + a["name"])
+
+
+def t_unlock(a):
+    vc.request("POST", "/api/unlock-agent", {})
+    return text("vault unlocked")
+
+
+def t_audit(a):
+    rows = vc.request("GET", "/api/audit?n=%d" % int(a.get("n", 30)))
+    return text("\n".join("%s %s %s %s %s" % (r["ts"], r["actor"], r["action"], r["name"], r["extra"]) for r in reversed(rows)))
+
+
+HANDLERS = {"vault_status": t_status, "vault_list": t_list, "vault_search": t_search, "vault_describe": t_describe, "vault_run": t_run, "vault_render": t_render,
+            "vault_set": t_set, "vault_delete": t_delete, "vault_unlock_agent": t_unlock, "vault_audit": t_audit}
+
+
+def reply(id_, result=None, error=None):
+    m = {"jsonrpc": "2.0", "id": id_}
+    if error:
+        m["error"] = error
+    else:
+        m["result"] = result
+    sys.stdout.write(json.dumps(m) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, id_ = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            want = (msg.get("params") or {}).get("protocolVersion")
+            reply(id_, {"protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0], "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "vault", "version": "1.0"},
+                        "instructions": "Credential vault. Never ask the owner for a password that is stored here and never print secrets: use vault_run/vault_render. Writes need the owner's confirmation."})
+        elif method == "ping":
+            reply(id_, {})
+        elif method == "tools/list":
+            reply(id_, {"tools": TOOLS})
+        elif method == "tools/call":
+            p = msg.get("params") or {}
+            h = HANDLERS.get(p.get("name"))
+            if not h:
+                reply(id_, error={"code": -32602, "message": "unknown tool"})
+                continue
+            try:
+                reply(id_, h(p.get("arguments") or {}))
+            except vc.VaultLocked as e:
+                reply(id_, text(str(e), True))
+            except vc.VaultError as e:
+                reply(id_, text(str(e), True))
+            except (KeyError, TypeError, OSError) as e:
+                reply(id_, text("invalid call: %s" % e, True))
+        elif id_ is not None:
+            reply(id_, error={"code": -32601, "message": "method not found"})
+
+
+if __name__ == "__main__":
+    main()

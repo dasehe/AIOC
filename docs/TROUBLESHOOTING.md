@@ -26,3 +26,9 @@ First step, always: `aioc status` and `journalctl -u aioc -n 50 --no-pager`.
 | `unattended-upgrades` surprises | Disable the "automatic security updates" checkbox in `reconfigure`. |
 
 Still stuck? Open an issue with the output of `aioc status` (remove IPs/tokens first).
+
+## Credential vault
+- **Browser warns about the certificate:** the vault uses a self-signed certificate. Compare the SHA-256 fingerprint shown by `aioc vault url` once, then accept it.
+- **The agent says the vault is locked:** after a reboot the vault stays locked unless *unlock after reboot* is on. Open `aioc vault url` and enter the passphrase, or run `aioc vault auto on`. The agent itself reconnects regardless.
+- **Cannot reach the web UI from another network:** only the container's own subnets are allowed. Add yours (e.g. a VPN) to `allow` in `/etc/vault/config.json` and run `aioc vault restart`. Never publish the port to the internet.
+- **Forgot the passphrase:** it cannot be recovered. Restore an older backup of `vault.enc` that you still can open, or create a new vault (`aioc vault remove`, then `aioc vault init`).

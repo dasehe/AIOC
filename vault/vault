@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""vault: credential vault CLI. Secrets are NOT printed: inject them with `exec` or `render`."""
+import argparse, json, os, stat, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import vaultclient as vc
+from vaultclient import _
+
+
+def die(msg, code=1):
+    print("vault: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def cmd_status(a):
+    st = vc.status()
+    print(_("vault: %s · %s") % (_("created") if st["exists"] else _("NOT CREATED (set it up in the web UI)"), _("unlocked") if st["unlocked"] else _("LOCKED")))
+    if st["unlocked"]:
+        try:
+            w = vc.request("GET", "/api/whoami")
+        except vc.VaultError:   # e.g. root or a user without a policy: the state line above is enough
+            return
+        print(_("this user = service «%s» · read: %s · write: %s") % (w["principal"], ", ".join(w["read"]) or "-", w["write"]))
+        if w.get("global_rules"):
+            print(_("owner's global rules:") + "\n" + w["global_rules"])
+
+
+def cmd_list(a):
+    items = vc.request("GET", "/api/entries")
+    if a.group:
+        items = [i for i in items if i["group"] == a.group]
+    if a.json:
+        print(json.dumps(items, indent=1, ensure_ascii=False))
+        return
+    for i in items:
+        sec = _("yes") if i["has_secret"] else _("EMPTY")
+        print("%-28s %-10s %-12s %-18s %s  [%s: %s]" % (i["name"], i["group"], i["kind"], i["username"], i["purpose"] or i["host"] or i["url"], _("secret"), sec))
+
+
+def cmd_search(a):
+    items = vc.request("GET", "/api/search?q=" + __import__("urllib.parse").parse.quote(" ".join(a.words)))
+    for i in items:
+        print("%-28s %-10s %s" % (i["name"], i["group"], i["purpose"] or i["host"] or i["url"]))
+    if not items:
+        print(_("no matches"))
+
+
+def cmd_show(a):
+    e = vc.request("GET", "/api/entry?name=" + a.name)
+    e["secret"] = _("(stored, not shown)") if e.pop("has_secret") else _("(empty)")
+    print(json.dumps(e, indent=1, ensure_ascii=False))
+
+
+def cmd_get(a):
+    if not a.reveal:
+        die(_("use --reveal to print the value (it is recorded in the audit log); prefer `vault exec` or `vault render`"))
+    sys.stdout.write(vc.get(a.name, a.field, use=False))
+
+
+def cmd_exec(a):
+    if a.wait:
+        vc.wait_unlocked(a.wait)
+    cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
+    if not cmd:
+        die(_("missing command after --"))
+    env = dict(os.environ)
+    for spec in a.env:
+        var, _, ref = spec.partition("=")
+        if not var or not ref:
+            die(_("format: -e VAR=name[#field] or -e VAR=vault://name#field"))
+        if not ref.startswith("vault://"):
+            ref = "vault://" + ref
+        env[var] = vc.resolve(ref, cmd=os.path.basename(cmd[0]))
+    os.execvpe(cmd[0], cmd, env)
+
+
+def cmd_render(a):
+    if a.wait:
+        vc.wait_unlocked(a.wait)
+    text = vc.resolve_text(open(a.src).read(), cmd="render:" + os.path.basename(a.src))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(a.dst, flags, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(a.dst, 0o600)
+    if not os.path.realpath(a.dst).startswith(("/run/", "/dev/shm/")):
+        print(_("vault: warning: %s is not in memory (/run or /dev/shm); the secret stays on disk") % a.dst, file=sys.stderr)
+
+
+def cmd_set(a):
+    body = {"name": a.name, "user_confirmed": a.user_confirmed}
+    for k in ("group", "kind", "username", "host", "url", "notes", "purpose", "rules", "access"):
+        v = getattr(a, k)
+        if v is not None:
+            body[k] = v
+    for k in ("tags", "related", "allow_cmds", "deny_cmds"):
+        val = getattr(a, k)
+        if val is not None:
+            body[k] = [t.strip() for t in val.split(",") if t.strip()]
+    if a.secret_stdin:
+        body["secret"] = sys.stdin.read().rstrip("\n")
+    e = vc.request("POST", "/api/entry", body)
+    print(_("saved: %s (secret: %s)") % (e["name"], _("yes") if e["has_secret"] else _("empty")))
+
+
+def cmd_delete(a):
+    vc.request("DELETE", "/api/entry?name=%s&user_confirmed=%s" % (a.name, __import__("urllib.parse").parse.quote(a.user_confirmed)))
+    print(_("deleted: ") + a.name)
+
+
+def cmd_init(a):
+    """Root only: create the vault (and optionally enable agent unlock) without opening the web UI."""
+    import getpass
+    if os.geteuid() != 0:
+        die(_("only root can run `vault init`"))
+    if sys.stdin.isatty():
+        pw = getpass.getpass(_("Master passphrase (12+ characters): "))
+        if pw != getpass.getpass(_("Repeat the passphrase: ")):
+            die(_("The two passphrases do not match"))
+    else:
+        pw = sys.stdin.read().rstrip("\n")
+    vc.request("POST", "/api/setup", {"passphrase": pw})
+    print(_("vault created"))
+    if a.agent_unlock != "no":
+        vc.request("POST", "/api/agent", {"enable": True, "mode": a.agent_unlock, "passphrase": pw, "uids": a.uids})
+        print(_("agent unlock enabled (%s)") % a.agent_unlock)
+
+
+def cmd_agent(a):
+    """Root only: enable/disable agent unlock. The passphrase is read from stdin (or prompted)."""
+    import getpass
+    if os.geteuid() != 0:
+        die(_("only root can change agent unlock"))
+    pw = getpass.getpass(_("Master passphrase: ")) if sys.stdin.isatty() else sys.stdin.read().rstrip("\n")
+    body = {"enable": a.action == "enable", "mode": a.mode, "passphrase": pw, "uids": a.uids}
+    vc.request("POST", "/api/agent", body)
+    print(_("agent unlock enabled (%s)") % a.mode if a.action == "enable" else _("agent unlock disabled"))
+
+
+def cmd_unlock_agent(a):
+    vc.request("POST", "/api/unlock-agent", {})
+    print(_("vault unlocked with the agent unlock key"))
+
+
+def cmd_audit(a):
+    for r in reversed(vc.request("GET", "/api/audit?n=%d" % a.n)):
+        print("%s  %-26s %-14s %-24s %s" % (r["ts"], r["actor"], r["action"], r["name"], r["extra"]))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="vault", description=__doc__)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("status").set_defaults(f=cmd_status)
+    s = sp.add_parser("list"); s.add_argument("--group"); s.add_argument("--json", action="store_true"); s.set_defaults(f=cmd_list)
+    s = sp.add_parser("search", help="find entries by meaning (name, purpose, tags, host, notes)"); s.add_argument("words", nargs="+"); s.set_defaults(f=cmd_search)
+    s = sp.add_parser("show"); s.add_argument("name"); s.set_defaults(f=cmd_show)
+    s = sp.add_parser("get"); s.add_argument("name"); s.add_argument("--field", default="secret"); s.add_argument("--reveal", action="store_true"); s.set_defaults(f=cmd_get)
+    s = sp.add_parser("exec", help="vault exec [--wait S] -e VAR=name#field ... -- command")
+    s.add_argument("-e", "--env", action="append", default=[]); s.add_argument("--wait", type=int, default=0)
+    s.add_argument("command", nargs=argparse.REMAINDER); s.set_defaults(f=cmd_exec)
+    s = sp.add_parser("render", help="fill {{vault:name#field}} in a template and write it with mode 600")
+    s.add_argument("src"); s.add_argument("dst"); s.add_argument("--wait", type=int, default=0); s.set_defaults(f=cmd_render)
+    s = sp.add_parser("set", help="create/update (needs --user-confirmed with the owner's confirmation)")
+    s.add_argument("name"); s.add_argument("--group"); s.add_argument("--kind"); s.add_argument("--username"); s.add_argument("--host")
+    s.add_argument("--url"); s.add_argument("--notes"); s.add_argument("--tags"); s.add_argument("--purpose"); s.add_argument("--rules"); s.add_argument("--access")
+    s.add_argument("--related"); s.add_argument("--allow-cmds", dest="allow_cmds", help="comma list of command names this entry may be used with"); s.add_argument("--deny-cmds", dest="deny_cmds"); s.add_argument("--secret-stdin", action="store_true")
+    s.add_argument("--user-confirmed", required=True); s.set_defaults(f=cmd_set)
+    s = sp.add_parser("delete"); s.add_argument("name"); s.add_argument("--user-confirmed", required=True); s.set_defaults(f=cmd_delete)
+    s = sp.add_parser("init", help="create the vault (root only; passphrase on stdin or prompted)")
+    s.add_argument("--agent-unlock", choices=["no", "local", "host"], default="no")
+    s.add_argument("--uids", type=int, nargs="+", default=[1000]); s.set_defaults(f=cmd_init)
+    s = sp.add_parser("agent", help="enable/disable agent unlock (root only; passphrase on stdin)")
+    s.add_argument("action", choices=["enable", "disable"]); s.add_argument("--mode", choices=["local", "host"], default="local")
+    s.add_argument("--uids", type=int, nargs="+", default=[1000]); s.set_defaults(f=cmd_agent)
+    sp.add_parser("unlock-agent", help="unlock with the service-held key (only if the owner enabled it and this uid is authorised)").set_defaults(f=cmd_unlock_agent)
+    s = sp.add_parser("audit"); s.add_argument("-n", type=int, default=30); s.set_defaults(f=cmd_audit)
+    a = p.parse_args()
+    try:
+        a.f(a)
+    except vc.VaultLocked as e:
+        die(str(e), 3)
+    except vc.VaultError as e:
+        die(str(e), 2)
+
+
+if __name__ == "__main__":
+    main()
