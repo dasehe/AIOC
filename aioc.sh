@@ -57,7 +57,7 @@ defaults() {
   AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
   SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; VAULT_SAVE=1; AGENT_CAPACITY=2; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
 }
-agent_user() { case ${AI_PROVIDER:-claude} in antigravity) echo agy;; *) echo claude;; esac; }   # each agent has its OWN Linux user, home, memory and workspace
+agent_user() { case ${AI_PROVIDER:-claude} in antigravity) echo agy;; master) echo vault;; *) echo claude;; esac; }   # each agent has its OWN Linux user, home, memory and workspace
 set_agent_vars() { AU=$(agent_user); AH=/home/$AU; AGENT_HOME=$AH/.local/bin; }
 load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; set_agent_vars; }
 save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
@@ -215,6 +215,7 @@ summary() { cat <<EOF
  Proxmox ....... $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
  SSH ........... $SSH_KEYS $SSH_TARGETS
  Local AI ...... $LOCAL_AI${LOCAL_MODEL:+ ($LOCAL_MODEL @ $LOCAL_URL)}
+ Master vault .. ${MASTER_HOST:-none}${MASTER_HOST:+ (policy $MASTER_POLICY)}
  Vault ......... $([[ $SEC_VAULT == 1 ]] && echo "on · AI uses it by itself: $([[ $VAULT_SAVE == 1 ]] && echo yes || echo no) · auto-unlock: $([[ $VAULT_AUTO == 1 ]] && echo yes || echo no)" || echo off)
  Security ...... confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY
 
@@ -604,6 +605,7 @@ if [[ ${VAULT:-0} == 1 ]]; then cat >>"$OUT" <<'EOF'
 - Never print, log or paste a secret and do not use `vault get --reveal` unless the owner asks. Inject it with `vault exec -e VAR=name#field -- command`, `vault render template /run/...`, or vault_run / vault_render.
 - You may create, change and delete entries when the owner asks in plain language: `vault set` / `vault delete` (vault_set / vault_delete) need the owner's explicit confirmation in the conversation, passed in --user-confirmed / user_confirmed. Record what you learn about a device (how its API works, what each credential is for) in `access` / `purpose` (never secrets). Prefer generate_secret over inventing passwords.
 - If the vault is locked (e.g. after a restart): run `vault unlock-agent` if agent unlock is enabled, otherwise ask the owner to unlock it (`aioc vault url` shows the address) and keep working on tasks that do not need secrets.
+- Vault network: `vault status` also shows the link to a master vault. Names that come from the master are `@master-name/entry`; the owner's policy decides whether a bare name uses the master's entry (default: your own first). If it says the MASTER IS UNREACHABLE, tell the owner once and keep working with the local copy. If it says the master has changes, ask the owner; on their yes run `vault sync apply --user-confirmed "<their words>"`, otherwise `vault sync skip`. Master entries are read-only here: to change one, tell the owner to edit it on the master.
 EOF
 fi
 if [[ ${VAULT_SAVE:-0} == 1 ]]; then cat >>"$OUT" <<'EOF'
@@ -853,6 +855,30 @@ vault_ask_save() {  # wizard step: the AI reads AND writes the vault on its own 
   (( SEC_VAULT )) || { VAULT_SAVE=0; return 0; }
   if yn "VAULT: LET THE AI USE IT BY ITSELF?\n\nIf you say YES (recommended):\n- $(agent_label) always looks in the vault first and will not ask you for a password that is already stored.\n- From now on, ANYTHING SECRET YOU TELL IT in the chat (passwords, tokens, keys, API logins) is SAVED IN THE VAULT right away, with its purpose and rules, and it tells you afterwards. You can also add or edit entries yourself in the web UI.\n- It can use stored secrets to act (vault_run) without asking each time. It never prints them.\n- Deleting entries still needs your confirmation.\n\nIf you say NO, it asks you before every use or save.\n\nChange it later: aioc reconfigure > Security." y; then VAULT_SAVE=1; else VAULT_SAVE=0; fi
 }
+vault_fp() {   # SHA-256 fingerprint of the TLS certificate served at $1:$2 (empty if unreachable)
+  timeout 8 openssl s_client -connect "$1:$2" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//'
+}
+vault_ask_link() {   # wizard step: optionally link this vault to a master vault (sync) right at install
+  MASTER_HOST=""; MASTER_PW=""; MASTER_FP=""; MASTER_POLICY=local-first
+  (( SEC_VAULT )) || return 0
+  yn "VAULT NETWORK (optional)\n\nDo you have a MASTER vault on your network (another AIOC installed as 'Vault master only')?\n\nIf you link to it, this vault can use and mirror the entries the master shares with it, and keep its own entries too. You choose below how the two are combined.\n\nYou type the master's IP and its vault passphrase once (the passphrase is not stored).\n\nLink to a master now? (You can also do it later: aioc vault link)" n || return 0
+  local h fp
+  while :; do
+    h=$(inp "IP or name of the master vault (port 8443 unless you add :port):" "")
+    [[ -n $h ]] || return 0
+    fp=$(vault_fp "${h%%:*}" "$( [[ $h == *:* ]] && echo "${h##*:}" || echo 8443)")
+    if [[ -z $fp ]]; then msg "Cannot reach $h. Check the address and that the master vault is running and its firewall allows this container."; continue; fi
+    yn "Certificate of the master vault at $h:\n\n$fp\n\nIs this the fingerprint shown by your master (aioc vault status on it, or the browser's certificate details)?" n && break
+    msg "Not confirmed. Check the address or the fingerprint."
+  done
+  MASTER_HOST=$h; MASTER_FP=${fp//:/}
+  MASTER_PW=$(pass "Passphrase of the MASTER vault (used once, not stored):")
+  MASTER_POLICY=$(menu "How should this vault use the master?\n\nYou can change it later with: vault sync policy <mode>" local-first \
+    local-first  "DEFAULT: my own entries first; if a name is not mine, use the master's" \
+    master-first "The master's entries first; mine if the master has none or is down" \
+    mirror       "Master entries only as @master/name (never replace my names)" \
+    local-only   "Linked, but my names never use the master's entries")
+}
 setup_vault() {
   if (( ! SEC_VAULT )); then
     if systemctl cat vaultd >/dev/null 2>&1; then systemctl disable --now vaultd >/dev/null 2>&1 || true; log "Credential vault service stopped and disabled (its data is kept)."; fi
@@ -863,7 +889,7 @@ setup_vault() {
   id vault &>/dev/null || useradd -r -M -d /var/lib/vault -s /usr/sbin/nologin vault
   usermod -aG $AU vault
   install -d -m 755 /opt/vault /opt/vault/web /opt/vault/i18n /opt/vault/host /etc/vault
-  install -m 755 "$VAULT_SRC"/vaultd.py "$VAULT_SRC"/vault "$VAULT_SRC"/vault-mcp "$VAULT_SRC"/vaultclient.py /opt/vault/
+  install -m 755 "$VAULT_SRC"/vaultd.py "$VAULT_SRC"/vault "$VAULT_SRC"/vault-mcp "$VAULT_SRC"/vaultclient.py "$VAULT_SRC"/vsync.py /opt/vault/
   install -m 644 "$VAULT_SRC"/web/* /opt/vault/web/
   install -m 644 "$VAULT_SRC"/i18n/* /opt/vault/i18n/
   install -m 755 "$VAULT_SRC"/host/vault-host.sh /opt/vault/host/
@@ -921,6 +947,13 @@ EOF
     if printf '%s' "$VAULT_PW" | /opt/vault/vault init --agent-unlock "$mode" --uids "$(id -u $AU)"; then log "Vault created (agent unlock: $mode)."; else warn "Could not create the vault now: create it in the web UI ('aioc vault url')."; fi
   fi
   VAULT_PW=""
+  if [[ $AI_PROVIDER == master ]] && vault_created; then "$VAULT_BIN" master enable --name "$(hostname)" >/dev/null 2>&1 || warn "Could not enable the master role: run 'aioc vault master enable'"; fi
+  if [[ -n ${MASTER_HOST:-} ]]; then
+    if printf '%s' "$MASTER_PW" | "$VAULT_BIN" link "$MASTER_HOST" --fingerprint "$MASTER_FP" --policy "$MASTER_POLICY" >/dev/null 2>"$T/linkerr"; then
+      ok "Linked to the master vault $MASTER_HOST (policy: $MASTER_POLICY; change it with: vault sync policy ...)"
+    else warn "Could not link to the master now ($(tr '\n' ' ' <"$T/linkerr" | cut -c1-160)). Do it later with: aioc vault link $MASTER_HOST"; fi
+    MASTER_PW=""; MASTER_HOST=""
+  fi
   vault_created || log "The vault has no passphrase yet: create it at $(vault_url) (or run: aioc vault init)."
   # let the agent use the vault natively (MCP tools); every installed agent gets it
   if [[ -x /home/claude/.local/bin/claude ]]; then
@@ -941,6 +974,7 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
       echo "Web UI: $(vault_url)"
       echo "Certificate fingerprint (check it on your first visit): $(openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)"
       ;;
+    link|unlink|sync|master) "$VAULT_BIN" "$@";;
     url) echo "$(vault_url)"; openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | sed 's/^/SHA-256 /; s/sha256 Fingerprint=//';;
     restart) systemctl restart vaultd; sleep 1; systemctl is-active vaultd;;
     logs) journalctl -u vaultd -n 60 --no-pager;;
@@ -1002,7 +1036,7 @@ sec_fullauto() {  # FULL AUTO: no restrictions; returns 1 if the user does not a
     SSH_KEYS=yes; sec_ssh
   fi
 }
-provider_name() { case $AI_PROVIDER in claude) echo "Anthropic Claude (Claude Code)";; antigravity) echo "Google Antigravity (agy CLI)";; *) echo "$AI_PROVIDER";; esac; }
+provider_name() { case $AI_PROVIDER in master) echo "Vault master (no AI agent)";; claude) echo "Anthropic Claude (Claude Code)";; antigravity) echo "Google Antigravity (agy CLI)";; *) echo "$AI_PROVIDER";; esac; }
 agent_label()   { case $AI_PROVIDER in antigravity) echo "Antigravity";; *) echo "Claude";; esac; }
 agent_bin()     { case $AI_PROVIDER in antigravity) echo agy;; *) echo claude;; esac; }
 choose_provider() {
@@ -1012,6 +1046,7 @@ choose_provider() {
     p=$(menu "Which AI will run this Operations Center?" "${AI_PROVIDER:-claude}" \
       claude      "Anthropic Claude: Claude Code + Remote Control (claude.ai/code)" \
       antigravity "Google Antigravity: agy CLI + Remote Control (antigravity.google.com)" \
+      master      "Vault master only: NO AI agent. A vault that other AIOC containers link to" \
       gemini      "Google Gemini: Gemini CLI                       (coming soon)" \
       openai      "OpenAI: Codex CLI                               (coming soon)" \
       local       "Local model: Ollama / LM Studio on your LAN     (coming soon)")
@@ -1020,6 +1055,7 @@ choose_provider() {
       antigravity) AI_PROVIDER=antigravity; set_agent_vars
         msg "ANTIGRAVITY: what is different\n\n- Linking: Remote Control or manual (no self-hosted runner).\n- Guard rails: Antigravity only has ALLOW rules (no deny/ask lists and no locked system policy). SANDBOX/FULL restrict by allow-list; FULL and FULL AUTO allow all commands. The real wall is the Proxmox firewall.\n- 'local-ai agent' and 'aioc bypass' are Claude-only.\n- Login: Google account (a link to open on any device, paste the code back)."
         break;;
+      master)      AI_PROVIDER=master; set_agent_vars; break;;
       *) msg "$p support is coming soon.\n\nPick Claude or Antigravity to continue.";;
     esac
   done
@@ -1074,6 +1110,35 @@ done_screen() {   # $1 = 1 when the account was linked during the install
   echo " ${C_D}Everyday commands: aioc status · logs · restart · reconfigure · backup · update · vault · uninstall${C_0}"
   echo " ${C_D}Only one agent runs at a time. Switch with: aioc reconfigure${C_0}"
 }
+install_master() {   # 'Vault master only': the vault + the sync API, no AI agent, no agent account, no Remote Control
+  step 2 "Vault"
+  msg "VAULT MASTER\n\nThis container will hold a vault that your other AIOC containers can link to and share entries with.\n\n- No AI agent is installed here: that keeps the most valuable container as small as possible.\n- You choose a master passphrase (12+ characters). It is the key to everything: keep it offline.\n- The vault unlocks itself after a reboot, so the master stays available to your containers (it keeps its key in this container).\n- You decide on the master, per container, what it may read or write.\n\nProtect this container: restrict it with the Proxmox firewall to the containers that need it."
+  while :; do
+    vault_ask_pass
+    [[ -n $VAULT_PW ]] && break
+    msg "A master vault needs its passphrase now."
+  done
+  SEC_VAULT=1; VAULT_AUTO=1; VAULT_SAVE=0; SEC_MEMORY=0; SEC_AUDIT=1; PVE_LEVEL=none; LINK_MODE=manual; ENV_MODE=sandbox
+  step 3 "Confirm"
+  yn "Review your choices:\n\n Type .......... Vault master (no AI agent)\n Vault ......... passphrase set · auto-unlock after reboot: yes\n Web UI ........ https://$(hostname -I | awk '{print $1}'):8443\n\nInstall now?" y || cancel
+  BT="AIOC · Vault master · Installing"
+  phase "1 of 2 · Packages"; save
+  export DEBIAN_FRONTEND=noninteractive; apt-get update -qq
+  apt-get install -y -qq --no-install-recommends curl ca-certificates jq procps iputils-ping openssl nano python3 python3-cryptography unattended-upgrades >/dev/null
+  mkdir -p "$CONF_DIR"
+  phase "2 of 2 · Vault and master role"; setup_vault
+  echo; echo "${C_B}${C_G}╔══════════════════════════════════════════════════════════════╗${C_0}"
+  echo "${C_B}${C_G}║   MASTER VAULT IS READY                                      ║${C_0}"
+  echo "${C_B}${C_G}╚══════════════════════════════════════════════════════════════╝${C_0}"
+  echo " ${C_B}Web UI${C_0} ........ $(vault_url)"
+  echo " ${C_B}Fingerprint${C_0} ... $(openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//')"
+  echo
+  echo " ${C_B}What now${C_0}"
+  echo "   1. Open the web UI, accept the certificate and add the entries you want to share."
+  echo "   2. On each AIOC container: ${C_C}aioc vault link $(hostname -I | awk '{print $1}')${C_0} (or choose it in its installer)."
+  echo "   3. Decide what each container may do: ${C_C}aioc vault master${C_0}  (spaces, grants: none / read / write)."
+  echo; echo " ${C_D}Everyday commands: aioc status · update · backup · vault · uninstall${C_0}"
+}
 do_install() {
   preflight; load
   [[ ! -f $CONF ]] || die "Already installed. Use: aioc reconfigure | uninstall"
@@ -1081,6 +1146,7 @@ do_install() {
   msg "WELCOME TO AIOC\n\nThis installs an AI agent in this container in 6 steps:\n\n  1  AI agent     Claude or Antigravity\n  2  Mode         how much freedom it gets\n  3  Access       Proxmox and other machines (optional)\n  4  Local AI     Ollama / LM Studio (optional)\n  5  Vault        encrypted store for passwords and keys\n  6  Confirm      review, then install (about 3 minutes)\n\nNothing changes until step 6.\nNeeds: Debian 12/13 or Ubuntu LTS, unprivileged CT, 1 vCPU,\n1 GB RAM, 8 GB disk, internet."
   step 1 "AI agent"
   choose_provider
+  if [[ $AI_PROVIDER == master ]]; then install_master; return; fi
   msg "AIOC sets up $(provider_name) inside this container.\n\nThe allowed network is managed by you (Proxmox firewall/VLAN). If you pick Proxmox access, the installer can create the API user and token for you (it asks for an admin login once, never stored).\n\nYou can change everything later with: aioc reconfigure"
   step 2 "Mode"
   local mode
@@ -1099,6 +1165,7 @@ do_install() {
   step 5 "Vault"
   vault_ask_pass
   vault_ask_save
+  vault_ask_link
   step 6 "Confirm"
   yn "Review your choices:\n\n$(summary)\n\nInstall now?" y || cancel
   BT="AIOC · AI Operations Center · Installing"
@@ -1390,6 +1457,7 @@ do_reconfigure() {
 }
 do_status() {
   need_installed
+  if [[ $AI_PROVIDER == master ]]; then echo "Vault master (no AI agent) · web: $(vault_url)"; do_vault status; return; fi
   echo "Bypass=$([[ $BYPASS == 1 ]] && echo ACTIVE || echo off) Environment=$ENV_MODE Proxmox=$PVE_LEVEL Linking=$LINK_MODE Lockdown=$LOCKDOWN · service: $(systemctl is-active aioc 2>/dev/null || true)"
   echo "AI provider: $(provider_name) (only one agent runs at a time)"
   if [[ $AI_PROVIDER == antigravity ]]; then echo -n "Internet (antigravity.google): "; curl -sS -m 6 -o /dev/null -w '%{http_code}\n' https://antigravity.google || echo FAILED
@@ -1501,7 +1569,9 @@ migrate_legacy_agent() {   # installs made before every agent had its own accoun
   ok "Account renamed: claude -> agy"
 }
 do_refresh() {
-  need_installed; migrate_legacy_agent; ensure_agent_user; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; restart_if_enabled
+  need_installed
+  if [[ $AI_PROVIDER == master ]]; then setup_vault; log "Vault re-applied."; return; fi
+   migrate_legacy_agent; ensure_agent_user; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; restart_if_enabled
   log "Scripts and configuration re-applied (your settings and memory are untouched)."
 }
 do_update() {
@@ -1555,6 +1625,9 @@ do_uninstall() {
   log "Uninstalled. Remove the session at claude.ai (Settings > Claude Code) or antigravity.google.com. If the Proxmox user was not deleted: pveum user delete $(pve_uid)"
 }
 
+if [[ -f $CONF ]] && grep -q '^AI_PROVIDER=master' "$CONF" 2>/dev/null; then
+  case ${1:-} in status|update|refresh|backup|vault|uninstall) ;; *) die "This container is a vault master (no AI agent). Available: aioc status | update | backup | vault | uninstall";; esac
+fi
 case "${1:-install}" in
   install) do_install;; reconfigure) do_reconfigure;; link) do_link;; relink) do_relink;;
   status) do_status;; lockdown) do_lockdown;; unlock) do_unlock;; pve-cmds) do_pvecmds;; pve-revoke) need_installed; pve_revoke;; start|stop|restart|logs) do_service "$1";; vault) shift; do_vault "$@";; memory) do_memory;; backup) shift; do_backup "$@";; restore) shift; do_restore "$@";; refresh) do_refresh;; ssh-add) shift; do_sshadd "$@";; update) do_update;; bypass) shift; do_bypass "$@";; uninstall) do_uninstall;;

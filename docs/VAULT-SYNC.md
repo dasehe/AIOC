@@ -1,6 +1,6 @@
 # Vault network: master vault, sync and sharing (design proposal)
 
-Status: **proposal, nothing implemented yet.** It extends the per-container vault (`docs/VAULT.md`) so several AIOC containers can share secrets in the ways below, without giving up the current rule that *every container keeps working with only its own vault*.
+Status: **phase 1 implemented** (identity, enrolment, signed snapshot, read-only mirror, policies, rights per space, outage handling, CLI, installer); phases 2-4 are still proposals. It extends the per-container vault (`docs/VAULT.md`) so several AIOC containers can share secrets in the ways below, without giving up the current rule that *every container keeps working with only its own vault*.
 
 ## What we want
 

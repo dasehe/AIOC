@@ -23,8 +23,8 @@ except (OSError, ValueError):
 
 def _(text):
     return _ES.get(text, text)
-_REF = re.compile(r"^vault://([a-z0-9][a-z0-9._/-]*)(?:#([a-z]+))?$")
-_TPL = re.compile(r"\{\{\s*vault:([a-z0-9][a-z0-9._/-]*)(?:#([a-z]+))?\s*\}\}")
+_REF = re.compile(r"^vault://(@?[a-z0-9][a-z0-9._/-]*)(?:#([a-z]+))?$")
+_TPL = re.compile(r"\{\{\s*vault:(@?[a-z0-9][a-z0-9._/-]*)(?:#([a-z]+))?\s*\}\}")
 
 
 class VaultError(Exception):

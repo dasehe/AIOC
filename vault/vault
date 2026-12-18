@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """vault: credential vault CLI. Secrets are NOT printed: inject them with `exec` or `render`."""
-import argparse, json, os, stat, sys
+import argparse, json, os, stat, sys, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import vaultclient as vc
 from vaultclient import _
@@ -11,10 +11,41 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def ago(t):
+    if not t:
+        return "-"
+    d = int(time.time() - t)
+    return "%ds" % d if d < 90 else "%dmin" % (d // 60) if d < 5400 else "%dh" % (d // 3600)
+
+
+def print_sync(sy):
+    """One-line (or short) state of the vault network, shown by `vault status` so the owner and the agent always know."""
+    if not sy or sy.get("role") in (None, "standalone", "locked"):
+        return
+    if sy.get("hub"):
+        print(_("master vault «%s»: %d clients") % (sy["hub"]["name"], sy["hub"]["clients"]))
+    l = sy.get("link")
+    if not l:
+        return
+    pol = l["policy"]["default"]
+    if l["state"] == "down":
+        print(_("⚠ MASTER VAULT UNREACHABLE since %s ago (%s): using the local copy (%d entries mirrored)") % (ago(l["down_since"]), l["master"], l["mirrored"]))
+    elif l["state"] == "pending":
+        p = l["pending"]
+        print(_("master «%s» has changes: +%d new, ~%d changed, -%d removed. Ask the owner, then: vault sync apply --user-confirmed \"...\"  (or: vault sync skip)")
+              % (l["master_name"], p["added"], p["changed"], p["removed"]))
+    else:
+        print(_("linked to master «%s» (%s): %d entries mirrored, last sync %s ago") % (l["master_name"], l["master"], l["mirrored"], ago(l["last_ok"])))
+    print(_("  policy: %s (change it with: vault sync policy local-first|master-first|mirror|local-only)") % pol)
+    if l.get("last_error") and l["state"] != "down":
+        print(_("  last error: ") + l["last_error"])
+
+
 def cmd_status(a):
     st = vc.status()
     print(_("vault: %s · %s") % (_("created") if st["exists"] else _("NOT CREATED (set it up in the web UI)"), _("unlocked") if st["unlocked"] else _("LOCKED")))
     if st["unlocked"]:
+        print_sync(st.get("sync"))
         try:
             w = vc.request("GET", "/api/whoami")
         except vc.VaultError:   # e.g. root or a user without a policy: the state line above is enough
@@ -22,6 +53,97 @@ def cmd_status(a):
         print(_("this user = service «%s» · read: %s · write: %s") % (w["principal"], ", ".join(w["read"]) or "-", w["write"]))
         if w.get("global_rules"):
             print(_("owner's global rules:") + "\n" + w["global_rules"])
+
+
+def need_root():
+    if os.geteuid() != 0:
+        die(_("only root (the owner) can do this"))
+
+
+def master_secret(prompt):
+    import getpass
+    return getpass.getpass(prompt) if sys.stdin.isatty() else sys.stdin.read().rstrip("\n")
+
+
+def cmd_link(a):
+    """Root only: link this vault to a master vault (master passphrase typed once, never stored)."""
+    need_root()
+    pr = vc.request("POST", "/api/sync", {"op": "probe", "url": a.master})
+    fp = pr["fp"]
+    pretty = ":".join(fp[i:i + 2] for i in range(0, len(fp), 2)).upper()
+    print(_("Master at %s:%s. Certificate fingerprint (SHA-256):\n  %s") % (pr["host"], pr["port"], pretty))
+    if a.fingerprint:
+        if a.fingerprint.lower().replace(":", "") != fp:
+            die(_("The fingerprint does not match: not linking"))
+    elif not a.yes:
+        if not sys.stdin.isatty() or input(_("Is this the fingerprint shown by your master vault? [y/N] ")).strip().lower() not in ("y", "s", "yes", "si", "sí"):
+            die(_("Not confirmed: not linking"))
+    pw = master_secret(_("Master vault passphrase (used once, not stored): "))
+    r = vc.request("POST", "/api/sync", {"op": "link", "url": a.master, "passphrase": pw, "fingerprint": fp, "policy": a.policy, "grant": a.grant, "name": a.name})
+    print(_("linked."))
+    print_sync(r)
+    print(_("Default policy: %s. You can change it any time: vault sync policy local-first|master-first|mirror|local-only") % a.policy)
+
+
+def cmd_unlink(a):
+    need_root()
+    vc.request("POST", "/api/sync", {"op": "unlink"})
+    print(_("unlinked (the mirror was removed; your own entries are untouched)"))
+
+
+def cmd_sync(a):
+    if a.action == "status":
+        r = vc.request("GET", "/api/sync")
+        if r.get("role") in ("standalone", None):
+            print(_("standalone: not linked to a master vault and not a master"))
+        print_sync(r)
+        return
+    if a.action == "policy":
+        need_root()
+        rules = {}
+        for spec in a.rule or []:
+            pat, _eq, mode = spec.partition("=")
+            rules[pat] = mode
+        body = {"op": "policy", "default": a.mode} if a.mode else {"op": "policy", "rules": rules}
+        r = vc.request("POST", "/api/sync", body)
+        print_sync(r)
+        return
+    body = {"op": a.action, "user_confirmed": a.user_confirmed or ("root" if os.geteuid() == 0 else "")}
+    print_sync(vc.request("POST", "/api/sync", body))
+
+
+def cmd_master(a):
+    need_root()
+    if a.action == "enable":
+        r = vc.request("POST", "/api/hub", {"op": "enable", "name": a.name})
+        print(_("this vault is now a master vault named «%s». Link clients with: vault link <this-ip>") % r["name"])
+        return
+    if a.action == "disable":
+        vc.request("POST", "/api/hub", {"op": "disable"})
+        print(_("master role disabled (clients keep their mirrors but cannot sync)"))
+        return
+    if a.action == "space":
+        r = vc.request("POST", "/api/hub", {"op": "space", "space": a.args[0], "patterns": a.args[1:]})
+    elif a.action == "grant":
+        if len(a.args) != 3:
+            die(_("usage: vault master grant CLIENT SPACE none|read|write"))
+        r = vc.request("POST", "/api/hub", {"op": "grant", "client": a.args[0], "space": a.args[1], "right": a.args[2]})
+    elif a.action == "remove":
+        r = vc.request("POST", "/api/hub", {"op": "remove", "client": a.args[0]})
+    else:
+        r = vc.request("GET", "/api/hub")
+    if not r["enabled"]:
+        print(_("this vault is not a master (enable it with: vault master enable)"))
+        return
+    print(_("master «%s»") % r["name"])
+    print(_("spaces:"))
+    for k, v in r["spaces"].items():
+        print("  %-14s %s" % (k, " ".join(v)))
+    print(_("clients:"))
+    for c in r["clients"] or []:
+        print("  %-18s seen %-26s %s" % (c["name"], c["last_seen"] or "never", " ".join("%s=%s" % kv for kv in c["rights"].items()) or _("no rights (nothing shared)")))
+    if not r["clients"]:
+        print("  -")
 
 
 def cmd_list(a):
@@ -33,7 +155,8 @@ def cmd_list(a):
         return
     for i in items:
         sec = _("yes") if i["has_secret"] else _("EMPTY")
-        print("%-28s %-10s %-12s %-18s %s  [%s: %s]" % (i["name"], i["group"], i["kind"], i["username"], i["purpose"] or i["host"] or i["url"], _("secret"), sec))
+        print("%-28s %-10s %-12s %-18s %s  [%s: %s]%s" % (i["name"], i["group"], i["kind"], i["username"], i["purpose"] or i["host"] or i["url"], _("secret"), sec,
+                                                      _("  ← master") if i.get("source") == "master" else ""))
 
 
 def cmd_search(a):
@@ -171,6 +294,17 @@ def main():
     s = sp.add_parser("agent", help="enable/disable agent unlock (root only; passphrase on stdin)")
     s.add_argument("action", choices=["enable", "disable"]); s.add_argument("--mode", choices=["local", "host"], default="local")
     s.add_argument("--uids", type=int, nargs="+", default=[1000]); s.set_defaults(f=cmd_agent)
+    s = sp.add_parser("link", help="link this vault to a master vault (root only)")
+    s.add_argument("master", help="IP or host[:port] of the master vault"); s.add_argument("--policy", default="local-first", choices=["local-first", "master-first", "mirror", "local-only"])
+    s.add_argument("--grant", default="read", choices=["read", "write", "none"], help="rights to request on the master's space «all» (the master passphrase authorises it)")
+    s.add_argument("--name"); s.add_argument("--fingerprint", help="expected certificate fingerprint (skips the question)"); s.add_argument("--yes", action="store_true"); s.set_defaults(f=cmd_link)
+    sp.add_parser("unlink", help="remove the link and the mirror (root only)").set_defaults(f=cmd_unlink)
+    s = sp.add_parser("sync", help="state of the vault network; now | apply | skip | policy")
+    s.add_argument("action", nargs="?", default="status", choices=["status", "now", "apply", "skip", "policy"])
+    s.add_argument("mode", nargs="?", choices=["local-first", "master-first", "mirror", "local-only"]); s.add_argument("--rule", action="append", help="PATTERN=MODE (policy per name pattern)")
+    s.add_argument("--user-confirmed"); s.set_defaults(f=cmd_sync)
+    s = sp.add_parser("master", help="manage this vault as a master (root only): enable | disable | status | space NAME PATTERN... | grant CLIENT SPACE RIGHT | remove CLIENT")
+    s.add_argument("action", nargs="?", default="status", choices=["enable", "disable", "status", "space", "grant", "remove"]); s.add_argument("args", nargs="*"); s.add_argument("--name"); s.set_defaults(f=cmd_master)
     sp.add_parser("unlock-agent", help="unlock with the service-held key (only if the owner enabled it and this uid is authorised)").set_defaults(f=cmd_unlock_agent)
     s = sp.add_parser("audit"); s.add_argument("-n", type=int, default=30); s.set_defaults(f=cmd_audit)
     a = p.parse_args()

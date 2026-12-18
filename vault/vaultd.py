@@ -8,6 +8,8 @@
 """
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, socket, socketserver, ssl, struct
 import sys, threading, time, urllib.parse
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # the service runs with -I
+import vsync
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -112,6 +114,7 @@ class Core:
             return None
 
     def _save(self):
+        self.data["rev"] = self.data.get("rev", 0) + 1   # change counter: the master's clients ask "anything new since rev N?"
         header = {"v": 2, "kdf": "scrypt", **SCRYPT, "salt": base64.b64encode(self.salt).decode()}
         nonce = os.urandom(12)
         aad = json.dumps({"v": 2}, sort_keys=True).encode()
@@ -261,15 +264,33 @@ class Core:
                 "host": e.get("host", ""), "url": e.get("url", ""), "tags": e.get("tags", []), "purpose": e.get("purpose", ""), "has_secret": bool(e.get("secret")),
                 "updated": e.get("updated", "")}
 
+    def _view(self):
+        """Entries as the readers see them: local ones plus the master's mirror, resolved with the client policy.
+        Returns (entries, names that come from the master). Writes always go to data[\"entries\"] (the mirror is read-only)."""
+        ents, mir = self.data["entries"], self.data.get("mirror") or {}
+        if not mir:
+            return ents, set()
+        v, src = dict(ents), set()
+        for mname, me in mir.items():            # "@master/red/router" is always reachable by its full name
+            v[mname] = me
+            src.add(mname)
+            bare = mname.split("/", 1)[1]
+            mode = SYNC.mode_for(bare)
+            if mode == "master-first" or (mode == "local-first" and bare not in ents):
+                v[bare] = me
+                src.add(bare)
+        return v, src
+
     def list(self):
         with self.lock:
             self.need()
-            return sorted((self._meta(n, e) for n, e in self.data["entries"].items()), key=lambda m: (m["group"], m["name"]))
+            ents, src = self._view()
+            return sorted((dict(self._meta(n, e), source="master" if n in src else "local") for n, e in ents.items()), key=lambda m: (m["group"], m["name"]))
 
     def get(self, name, reveal=False):
         with self.lock:
             self.need()
-            e = self.data["entries"].get(name)
+            e = self._view()[0].get(name)
             if not e:
                 raise VaultError(_("Not found: ") + name, 404)
             out = {k: v for k, v in e.items() if k not in ("secret", "history")}
@@ -286,7 +307,7 @@ class Core:
         with self.lock:
             self.need()
             out = []
-            for n, e in self.data["entries"].items():
+            for n, e in self._view()[0].items():
                 hay = " ".join([n] + [str(e.get(k, "")) for k in ("group", "username", "host", "url", "notes", "purpose", "access", "rules")]
                                + e.get("tags", []) + e.get("related", [])).lower()
                 if words and all(w in hay for w in words):
@@ -296,7 +317,7 @@ class Core:
     def cmd_allowed(self, name, cmd):
         """Per-entry command allow/deny lists (a guard rail against mistakes: the caller reports the command name)."""
         with self.lock:
-            e = self.data["entries"].get(name) or {}
+            e = self._view()[0].get(name) or {}
             deny, allow = e.get("deny_cmds", []), e.get("allow_cmds", [])
         if cmd and any(fnmatch.fnmatchcase(cmd, p) for p in deny):
             return False
@@ -307,7 +328,7 @@ class Core:
     def field(self, name, field):
         with self.lock:
             self.need()
-            e = self.data["entries"].get(name)
+            e = self._view()[0].get(name)
             if not e:
                 raise VaultError(_("Not found: ") + name, 404)
             if field not in FIELDS:
@@ -336,6 +357,8 @@ class Core:
         return out
 
     def put(self, name, fields, actor):
+        if (name or "").startswith("@"):
+            raise VaultError(_("Entries that come from the master are read-only here: edit them on the master"), 403)
         if not NAME_RE.match(name or ""):
             raise VaultError(_("Invalid name (lowercase letters, digits, . _ / -)"))
         clean = self._clean(fields)
@@ -588,6 +611,7 @@ class Core:
 
 
 CORE = Core()
+SYNC = vsync.Sync(CORE, FIELDS, VaultError, socket.gethostname()[:40] or "vault")
 SESSIONS = {}
 SESS_LOCK = threading.Lock()
 
@@ -696,14 +720,50 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         path = u.path
         try:
+            if path.startswith("/sync/v1/"):
+                return self.sync_v1(method, path, q)
             if method == "GET" and not path.startswith("/api/"):
                 return self.static(path)
             return self.api(method, path, q)
-        except VaultError as e:
+        except (VaultError, vsync.SyncError) as e:
             return self.send(e.code, {"error": str(e)})
         except Exception as e:  # noqa
             CORE.audit(self.peer(), "error", path, type(e).__name__)
             return self.send(500, {"error": "Error interno"})
+
+    def sync_v1(self, method, path, q):
+        """Master side of the vault network. Web port only (the allowed-networks list applies); clients sign every request."""
+        if self.kind != "web":
+            raise VaultError(_("Route not found"), 404)
+        actor = "web:%s" % self.client_address[0]
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 100_000:
+            raise VaultError(_("Request body too large"), 413)
+        raw = self.rfile.read(n) if n else b""
+        if path == "/sync/v1/enroll" and method == "POST":
+            try:
+                d = json.loads(raw or b"{}")
+            except ValueError:
+                raise VaultError(_("Invalid JSON"))
+            r = SYNC.hub_enroll(d)
+            CORE.audit(actor, "hub_enroll", r["client_name"], "rights=%s" % json.dumps(r["rights"]))
+            return self.send(200, r)
+        if path == "/sync/v1/snapshot" and method == "GET":
+            try:
+                c = SYNC.hub_verify("GET", self.path, raw, self.headers)
+            except vsync.SyncError as e:
+                CORE.audit(actor, "hub_denied", "", str(e)[:120])
+                raise
+            r = SYNC.hub_snapshot(c, int(q.get("since", "-1") or -1))
+            if not r.get("unchanged"):
+                CORE.audit("client:%s" % c["name"], "hub_snapshot", "", "%d entries" % len(r["entries"]))
+            return self.send(200, r)
+        raise VaultError(_("Route not found"), 404)
+
+    def owner_only(self):
+        """Web owner session, or root on the local socket."""
+        if not (self.kind == "cli" and self.uid == 0):
+            self.web_only()
 
     def static(self, path):
         if self.kind != "web":
@@ -750,7 +810,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status" and method == "GET":
             s = get_session(self.cookie()) if self.kind == "web" else None
             return self.send(200, {"exists": CORE.exists(), "unlocked": CORE.unlocked, "authed": bool(s) or self.kind == "cli",
-                                   "csrf": s["csrf"] if s else ""})
+                                   "csrf": s["csrf"] if s else "", "sync": SYNC.status() if (self.kind == "cli" and CORE.unlocked) else None})
         if path == "/api/setup" and method == "POST":
             if self.kind != "web" and self.uid != 0:
                 raise VaultError(_("Setup is done from the web"), 403)
@@ -784,6 +844,48 @@ class Handler(BaseHTTPRequestHandler):
             CORE.unlock_agent(actor)
             return self.send(200, {"unlocked": True})
         self.authed(need_csrf=(method != "GET"))
+        if path == "/api/sync":
+            if method == "GET":
+                if self.kind == "cli" and self.uid != 0:
+                    self.pr()
+                return self.send(200, SYNC.status())
+            d = self.body()
+            op = d.get("op")
+            if op in ("apply", "skip", "now"):      # same rule as any write: the owner (web/root) or a service with write + the owner's confirmation
+                if not (self.kind == "cli" and self.uid == 0):
+                    self.confirm_ok(d)
+                if op == "now":
+                    SYNC.sync_now()
+                    return self.send(200, SYNC.status())
+                return self.send(200, SYNC.apply_pending(actor) if op == "apply" else SYNC.skip_pending(actor))
+            self.owner_only()
+            if op == "probe":
+                return self.send(200, SYNC.probe(str(d.get("url", ""))))
+            if op == "link":
+                r = SYNC.link(str(d.get("url", "")), str(d.get("passphrase", "")), str(d.get("fingerprint", "")), str(d.get("policy", "local-first")),
+                              str(d.get("grant", "read")), d.get("name"))
+                CORE.audit(actor, "link", SYNC.status().get("link", {}).get("master", ""))
+                return self.send(200, r)
+            if op == "unlink":
+                CORE.audit(actor, "unlink")
+                return self.send(200, SYNC.unlink())
+            if op == "policy":
+                CORE.audit(actor, "sync_policy", "", json.dumps(d.get("default") or d.get("rules") or {})[:200])
+                return self.send(200, SYNC.set_policy(d.get("default"), d.get("rules")))
+            raise VaultError(_("Unknown operation"))
+        if path == "/api/hub":
+            self.owner_only()
+            if method == "GET":
+                return self.send(200, SYNC.hub_info())
+            d = self.body()
+            if d.get("op") == "enable":
+                CORE.audit(actor, "hub_enable")
+                return self.send(200, SYNC.hub_enable(d.get("name")))
+            if d.get("op") == "disable":
+                CORE.audit(actor, "hub_disable")
+                return self.send(200, SYNC.hub_disable())
+            CORE.audit(actor, "hub_admin", "", json.dumps({k: v for k, v in d.items() if k != "passphrase"})[:200])
+            return self.send(200, SYNC.hub_admin(d))
         if path == "/api/agent":
             if not (self.kind == "cli" and self.uid == 0 and method == "POST"):
                 self.web_only()
@@ -947,6 +1049,7 @@ def main():
     hs.socket = ctx.wrap_socket(hs.socket, server_side=True)
     CORE.audit("system", "start", "", "bind %s:%s" % (CFG["bind"], CFG["port"]))
     threading.Thread(target=boot_unlock, daemon=True).start()
+    threading.Thread(target=SYNC.loop, daemon=True).start()
     hs.serve_forever()
 
 

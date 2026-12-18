@@ -123,3 +123,22 @@ The vault does not depend on Claude. Anything that can run a shell command or sp
 | `vaultd.service` | systemd unit (hardened, restarts on failure). |
 
 Tests: `python3 vault/tests/test_vault.py` (standard library only).
+
+
+## Vault network (master and linked vaults)
+
+A vault can be linked to a **master vault** (another AIOC installed as *Vault master only*, with no AI agent). The client keeps its own vault and also gets a read-only mirror of what the master shares with it, as `@master/name` and, by policy, under the bare name.
+
+```bash
+# on the master (root): spaces and rights per client
+vault master                         # status: spaces and clients
+vault master space red 'red/*'       # a space = a set of name patterns
+vault master grant <client> red read # none | read | write (phase 1 serves read)
+# on a client (root): link once; the master passphrase is typed once and not stored
+vault link 192.168.1.50 [--policy local-first|master-first|mirror|local-only]
+vault sync                           # state; also shown by `vault status`
+vault sync policy master-first       # change how names are resolved
+vault sync apply | skip              # after the master was down: apply or skip the pending changes
+vault unlink
+```
+Design, trust model and the remaining phases: `docs/VAULT-SYNC.md`.
