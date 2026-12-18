@@ -173,5 +173,79 @@ class Net(unittest.TestCase):
         self.assertEqual(self.status()["role"], "standalone")
 
 
+class Write(unittest.TestCase):
+    """Two clients that may write to the master."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.m, cls.a, cls.b = Node(cls.tmp, "master", MP), Node(cls.tmp, "a", LP), Node(cls.tmp, "b", LP)
+        for n in (cls.m, cls.a, cls.b):
+            n.start(); n.setup()
+        cls.m.call("POST", "/api/hub", {"op": "enable", "name": "master"})
+        cls.fp = cls.a.call("POST", "/api/sync", {"op": "probe", "url": "127.0.0.1:%d" % cls.m.port})[1]["fp"]
+        for n, g in ((cls.a, "write"), (cls.b, "read")):
+            c, d = n.call("POST", "/api/sync", {"op": "link", "url": "127.0.0.1:%d" % cls.m.port, "passphrase": MP, "fingerprint": cls.fp, "policy": "local-first", "grant": g, "name": "client-" + g})
+            assert c == 200, d
+
+    @classmethod
+    def tearDownClass(cls):
+        for n in (cls.m, cls.a, cls.b): n.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def now(self, *nodes):
+        for n in nodes: n.call("POST", "/api/sync", {"op": "now"})
+
+    def test_01_push_moves_local_entries_to_the_master(self):
+        self.a.put("net/router", "r-1", group="net", username="admin")
+        self.a.put("net/switch", "s-1", group="net")
+        c, d = self.a.call("POST", "/api/sync", {"op": "push", "names": ["*"]}); self.assertEqual(c, 200, d)
+        self.assertEqual({r[0]: r[1] for r in d["results"]}, {"net/router": "pushed", "net/switch": "pushed"})
+        self.assertEqual(self.m.secret("net/router"), "r-1")                # it is on the master
+        self.assertEqual(self.a.secret("net/router"), "r-1")                # and still usable on a (now the master's copy)
+        self.assertEqual(self.a.call("GET", "/api/entry?name=@client-write-master/net/router")[0], 404)  # name uses the master's real name
+        self.now(self.b)
+        self.assertEqual(self.b.secret("net/router"), "r-1")                # the other client sees it (local-first)
+
+    def test_02_a_read_only_client_cannot_write(self):
+        self.b.put("net/x", "x")
+        c, d = self.b.call("POST", "/api/sync", {"op": "push", "names": ["net/x"]})
+        self.assertEqual(d["results"][0][1], "error"); self.assertIn("no write right", d["results"][0][2])
+        c, d = self.b.call("POST", "/api/entry", {"name": "@master/net/router", "secret": "hack"})
+        self.assertNotEqual(c, 200)
+
+    def test_03_write_through_to_the_master(self):
+        hub = self.a.call("GET", "/api/sync")[1]["link"]["master_name"]
+        c, d = self.a.call("POST", "/api/entry", {"name": "@%s/net/router" % hub, "secret": "r-2"}); self.assertEqual(c, 200, d)
+        self.assertEqual(self.m.secret("net/router"), "r-2")
+        self.assertEqual(self.a.secret("net/router"), "r-2")
+        self.now(self.b); self.assertEqual(self.b.secret("net/router"), "r-2")
+
+    def test_04_conflict_is_detected_and_resolved_by_policy(self):
+        self.m.put("net/router", "r-owner")                                   # the owner edits on the master meanwhile
+        self.a.put("net/router", "r-local-stale")                             # a has a stale local copy
+        c, d = self.a.call("POST", "/api/sync", {"op": "push", "names": ["net/router"]})
+        self.assertEqual(d["results"][0][1], "conflict")                      # ask (default): nothing overwritten
+        self.assertEqual(self.m.secret("net/router"), "r-owner")
+        c, d = self.a.call("POST", "/api/sync", {"op": "adopt", "names": ["net/router"]})
+        self.assertEqual(d["results"][0][1], "differs")
+        c, d = self.a.call("POST", "/api/sync", {"op": "push", "names": ["net/router"], "force": True})
+        self.assertEqual(d["results"][0][1], "pushed"); self.assertEqual(self.m.secret("net/router"), "r-local-stale")
+        self.a.call("POST", "/api/sync", {"op": "policy", "conflict": "master-wins"})
+        self.m.put("net/router", "r-owner-2"); self.a.put("net/router", "r-local-2")
+        c, d = self.a.call("POST", "/api/sync", {"op": "push", "names": ["net/router"]})
+        self.assertEqual(d["results"][0][1], "master-kept"); self.assertEqual(self.m.secret("net/router"), "r-owner-2")
+
+    def test_05_adopt_drops_identical_local_duplicates(self):
+        self.now(self.b)
+        self.b.put("net/switch", "s-1", group="net")                          # same content as the master's copy
+        c, d = self.b.call("POST", "/api/sync", {"op": "adopt", "names": ["*"]})
+        self.assertIn(["net/switch", "adopted", ""], d["results"])
+
+    def test_06_delete_through_to_the_master(self):
+        hub = self.a.call("GET", "/api/sync")[1]["link"]["master_name"]
+        c, d = self.a.call("DELETE", "/api/entry?name=@%s/net/switch" % hub); self.assertEqual(c, 200, d)
+        self.assertEqual(self.m.secret("net/switch"), None)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

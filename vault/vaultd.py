@@ -357,8 +357,12 @@ class Core:
         return out
 
     def put(self, name, fields, actor):
-        if (name or "").startswith("@"):
-            raise VaultError(_("Entries that come from the master are read-only here: edit them on the master"), 403)
+        if (name or "").startswith("@"):      # an entry of the master: written THROUGH to the master if this client has write there
+            try:
+                SYNC.write_through(name, fields, actor)
+            except vsync.SyncError as e:
+                raise VaultError(str(e), e.code)
+            return self.get(name)
         if not NAME_RE.match(name or ""):
             raise VaultError(_("Invalid name (lowercase letters, digits, . _ / -)"))
         clean = self._clean(fields)
@@ -373,9 +377,10 @@ class Core:
                 new = dict(old)
                 new.update(clean)
                 new["history"] = hist[:10]
+                new["ver"] = old.get("ver", 0) + 1
                 action = "update"
             else:
-                new = {"kind": "password", "created": now()}
+                new = {"kind": "password", "created": now(), "ver": 1}
                 new.update(clean)
                 action = "create"
             new["updated"] = now()
@@ -386,6 +391,12 @@ class Core:
         return self.get(name)
 
     def delete(self, name, actor):
+        if (name or "").startswith("@"):
+            try:
+                SYNC.delete_remote(name, actor)
+            except vsync.SyncError as e:
+                raise VaultError(str(e), e.code)
+            return
         with self.lock:
             self.need()
             if name not in self.data["entries"]:
@@ -611,7 +622,7 @@ class Core:
 
 
 CORE = Core()
-SYNC = vsync.Sync(CORE, FIELDS, VaultError, socket.gethostname()[:40] or "vault")
+SYNC = vsync.Sync(CORE, FIELDS, VaultError, socket.gethostname()[:40] or "vault", lambda n: bool(NAME_RE.match(n or "")))
 SESSIONS = {}
 SESS_LOCK = threading.Lock()
 
@@ -758,6 +769,21 @@ class Handler(BaseHTTPRequestHandler):
             if not r.get("unchanged"):
                 CORE.audit("client:%s" % c["name"], "hub_snapshot", "", "%d entries" % len(r["entries"]))
             return self.send(200, r)
+        if path == "/sync/v1/entry" and method in ("PUT", "DELETE"):
+            try:
+                c = SYNC.hub_verify(method, self.path, raw, self.headers)
+            except vsync.SyncError as e:
+                CORE.audit(actor, "hub_denied", "", str(e)[:120])
+                raise
+            if method == "PUT":
+                try:
+                    d = json.loads(raw or b"{}")
+                except ValueError:
+                    raise VaultError(_("Invalid JSON"))
+                r = SYNC.hub_write(c, d)
+            else:
+                r = SYNC.hub_delete(c, q.get("name", ""), int(q.get("base_ver", "0") or 0), q.get("force") == "1")
+            return self.send(200, r)
         raise VaultError(_("Route not found"), 404)
 
     def owner_only(self):
@@ -851,6 +877,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, SYNC.status())
             d = self.body()
             op = d.get("op")
+            if op in ("push", "adopt"):
+                if not (self.kind == "cli" and self.uid == 0):
+                    self.confirm_ok(d)
+                names = [str(n) for n in d.get("names", [])] or ["*"]
+                if op == "push":
+                    res = SYNC.push(names, adopt=not d.get("keep_local"), force=bool(d.get("force")), actor=actor)
+                else:
+                    res = SYNC.adopt(names, force=bool(d.get("force")), actor=actor)
+                return self.send(200, {"results": [list(r) for r in res]})
             if op in ("apply", "skip", "now"):      # same rule as any write: the owner (web/root) or a service with write + the owner's confirmation
                 if not (self.kind == "cli" and self.uid == 0):
                     self.confirm_ok(d)
@@ -871,7 +906,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, SYNC.unlink())
             if op == "policy":
                 CORE.audit(actor, "sync_policy", "", json.dumps(d.get("default") or d.get("rules") or {})[:200])
-                return self.send(200, SYNC.set_policy(d.get("default"), d.get("rules")))
+                return self.send(200, SYNC.set_policy(d.get("default"), d.get("rules"), d.get("conflict")))
             raise VaultError(_("Unknown operation"))
         if path == "/api/hub":
             self.owner_only()
@@ -971,8 +1006,7 @@ class Handler(BaseHTTPRequestHandler):
             CORE.set_settings(self.body(), actor)
             return self.send(200, CORE.settings())
         if path == "/api/passphrase" and method == "POST":
-            if self.kind != "web":
-                raise VaultError(_("Web only"), 403)
+            self.owner_only()      # the web owner, or root on the local socket
             d = self.body()
             CORE.change_pass(str(d.get("old", "")), str(d.get("new", "")), actor)
             return self.send(200, {"ok": True})
@@ -1004,6 +1038,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.handle_one("DELETE")
+
+    def do_PUT(self):
+        self.handle_one("PUT")
 
 
 class CliHandler(Handler):

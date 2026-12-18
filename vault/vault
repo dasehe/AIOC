@@ -36,7 +36,7 @@ def print_sync(sy):
               % (l["master_name"], p["added"], p["changed"], p["removed"]))
     else:
         print(_("linked to master «%s» (%s): %d entries mirrored, last sync %s ago") % (l["master_name"], l["master"], l["mirrored"], ago(l["last_ok"])))
-    print(_("  policy: %s (change it with: vault sync policy local-first|master-first|mirror|local-only)") % pol)
+    print(_("  policy: %s · conflicts: %s (change it with: vault sync policy local-first|master-first|mirror|local-only [--conflict ask|master-wins|local-wins|newest-wins])") % (pol, l.get("conflict", "ask")))
     if l.get("last_error") and l["state"] != "down":
         print(_("  last error: ") + l["last_error"])
 
@@ -85,10 +85,37 @@ def cmd_link(a):
     print(_("Default policy: %s. You can change it any time: vault sync policy local-first|master-first|mirror|local-only") % a.policy)
 
 
+def cmd_passwd(a):
+    """Root only: change the master passphrase from the container (current and new typed, or two lines on stdin)."""
+    need_root()
+    import getpass
+    if sys.stdin.isatty():
+        old = getpass.getpass(_("Current master passphrase: "))
+        new = getpass.getpass(_("New master passphrase (12+ characters): "))
+        if new != getpass.getpass(_("Repeat the new passphrase: ")):
+            die(_("The two passphrases do not match"))
+    else:
+        old, new = (sys.stdin.readline().rstrip("\n"), sys.stdin.readline().rstrip("\n"))
+    vc.request("POST", "/api/passphrase", {"old": old, "new": new})
+    print(_("passphrase changed. Agent unlock and linked containers keep working; keep the new one offline."))
+
+
 def cmd_unlink(a):
     need_root()
     vc.request("POST", "/api/sync", {"op": "unlink"})
     print(_("unlinked (the mirror was removed; your own entries are untouched)"))
+
+
+def cmd_push(a):
+    body = {"op": "push", "names": a.names, "keep_local": a.keep_local, "force": a.force, "user_confirmed": a.user_confirmed or ("root" if os.geteuid() == 0 else "")}
+    for n, st, note in vc.request("POST", "/api/sync", body)["results"]:
+        print("%-9s %s%s" % (st, n, "  (%s)" % note if note else ""))
+
+
+def cmd_adopt(a):
+    body = {"op": "adopt", "names": a.names, "force": a.force, "user_confirmed": a.user_confirmed or ("root" if os.geteuid() == 0 else "")}
+    for n, st, note in vc.request("POST", "/api/sync", body)["results"]:
+        print("%-9s %s%s" % (st, n, "  (%s)" % note if note else ""))
 
 
 def cmd_sync(a):
@@ -104,7 +131,13 @@ def cmd_sync(a):
         for spec in a.rule or []:
             pat, _eq, mode = spec.partition("=")
             rules[pat] = mode
-        body = {"op": "policy", "default": a.mode} if a.mode else {"op": "policy", "rules": rules}
+        body = {"op": "policy"}
+        if a.mode:
+            body["default"] = a.mode
+        if rules:
+            body["rules"] = rules
+        if a.conflict:
+            body["conflict"] = a.conflict
         r = vc.request("POST", "/api/sync", body)
         print_sync(r)
         return
@@ -298,11 +331,19 @@ def main():
     s.add_argument("master", help="IP or host[:port] of the master vault"); s.add_argument("--policy", default="local-first", choices=["local-first", "master-first", "mirror", "local-only"])
     s.add_argument("--grant", default="read", choices=["read", "write", "none"], help="rights to request on the master's space «all» (the master passphrase authorises it)")
     s.add_argument("--name"); s.add_argument("--fingerprint", help="expected certificate fingerprint (skips the question)"); s.add_argument("--yes", action="store_true"); s.set_defaults(f=cmd_link)
+    sp.add_parser("passwd", help="change the master passphrase (root only)").set_defaults(f=cmd_passwd)
     sp.add_parser("unlink", help="remove the link and the mirror (root only)").set_defaults(f=cmd_unlink)
     s = sp.add_parser("sync", help="state of the vault network; now | apply | skip | policy")
     s.add_argument("action", nargs="?", default="status", choices=["status", "now", "apply", "skip", "policy"])
     s.add_argument("mode", nargs="?", choices=["local-first", "master-first", "mirror", "local-only"]); s.add_argument("--rule", action="append", help="PATTERN=MODE (policy per name pattern)")
+    s.add_argument("--conflict", choices=["ask", "master-wins", "local-wins", "newest-wins"], help="what to do when your push meets a different master version (default: ask)")
     s.add_argument("--user-confirmed"); s.set_defaults(f=cmd_sync)
+    s = sp.add_parser("push", help="copy local entries to the master (it needs `write` there); the master copy then replaces the local one")
+    s.add_argument("names", nargs="+", help="entry names, or * for all"); s.add_argument("--keep-local", action="store_true"); s.add_argument("--force", action="store_true", help="yours wins over a different master version")
+    s.add_argument("--user-confirmed"); s.set_defaults(f=cmd_push)
+    s = sp.add_parser("adopt", help="drop local entries identical to the master's copy so the master version is used")
+    s.add_argument("names", nargs="+", help="entry names, or * for all"); s.add_argument("--force", action="store_true", help="also drop local entries that differ (the master's wins)")
+    s.add_argument("--user-confirmed"); s.set_defaults(f=cmd_adopt)
     s = sp.add_parser("master", help="manage this vault as a master (root only): enable | disable | status | space NAME PATTERN... | grant CLIENT SPACE RIGHT | remove CLIENT")
     s.add_argument("action", nargs="?", default="status", choices=["enable", "disable", "status", "space", "grant", "remove"]); s.add_argument("args", nargs="*"); s.add_argument("--name"); s.set_defaults(f=cmd_master)
     sp.add_parser("unlock-agent", help="unlock with the service-held key (only if the owner enabled it and this uid is authorised)").set_defaults(f=cmd_unlock_agent)

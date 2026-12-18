@@ -974,7 +974,7 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
       echo "Web UI: $(vault_url)"
       echo "Certificate fingerprint (check it on your first visit): $(openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)"
       ;;
-    link|unlink|sync|master) "$VAULT_BIN" "$@";;
+    link|unlink|sync|master|push|adopt|passwd) "$VAULT_BIN" "$@";;
     url) echo "$(vault_url)"; openssl x509 -in /etc/vault/tls.crt -noout -fingerprint -sha256 2>/dev/null | sed 's/^/SHA-256 /; s/sha256 Fingerprint=//';;
     restart) systemctl restart vaultd; sleep 1; systemctl is-active vaultd;;
     logs) journalctl -u vaultd -n 60 --no-pager;;
@@ -1000,7 +1000,7 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
       su - claude -c 'claude mcp remove vault --scope user' >/dev/null 2>&1 || true
       agy_run agy mcp remove vault >/dev/null 2>&1 || true
       systemctl daemon-reload; log "Vault service removed.";;
-    *) die "Usage: aioc vault status|url|restart|logs|init|auto on|off|remove";;
+    *) die "Usage: aioc vault status|url|restart|logs|init|auto on|off|passwd|link|sync|master|push|adopt|remove";;
   esac
 }
 
