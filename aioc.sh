@@ -27,10 +27,10 @@ LOCAL_TOKEN=""   # runtime only: new local AI token (empty = keep current)
 PVE_AUTO=0   # runtime only: 1 = create the Proxmox user/token with an admin login during apply
 VAULT_PW=""   # runtime only: vault master passphrase typed in the wizard (never stored; empty = create it later in the web UI)
 
-VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL SEC_VAULT VAULT_AUTO VAULT_SAVE)
+VARS=(AI_PROVIDER ENV_MODE PVE_LEVEL PVE_HOSTS PVE_PATH LINK_MODE SSH_KEYS SSH_TARGETS SEC_ASK SEC_NOBYPASS SEC_LOCKRULES SEC_AUDIT SEC_UPDATES SEC_NETTOOLS SEC_MEMORY LOCKDOWN BYPASS PVE_INSECURE PVE_AUTH PVE_USER PVE_REALM PVE_GUIDED PVE_NAME PVE_GROUP PVE_ROLE PVE_EXTRA LOCAL_AI LOCAL_URL LOCAL_MODEL SEC_VAULT VAULT_AUTO VAULT_SAVE AGENT_CAPACITY)
 defaults() {
   AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
-  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; VAULT_SAVE=1; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
+  SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; VAULT_SAVE=1; AGENT_CAPACITY=2; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
 }
 load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; }
 save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
@@ -639,7 +639,7 @@ write_unit() {
     # only one agent may be active: make sure an Antigravity daemon from a previous setup is stopped
     if [[ -x $AGENT_HOME/agy ]]; then agy_run agy remote-control stop >/dev/null 2>&1 || true; fi
     case $LINK_MODE in
-      remote) ex="$AGENT_HOME/claude remote-control --name $(hostname) --capacity 2"
+      remote) ex="$AGENT_HOME/claude remote-control --name $(hostname) --capacity ${AGENT_CAPACITY:-2}"
               if [[ $BYPASS == 1 || $ENV_MODE == fullauto ]]; then ex+=" --permission-mode bypassPermissions"; elif (( SEC_ASK )); then ex+=" --permission-mode default"; fi;;
       runner) ex="$AGENT_HOME/claude self-hosted-runner --environment-secret-file /etc/claude/environment-secret --base-dir /var/lib/aioc/work";;
       manual) systemctl disable --now aioc >/dev/null 2>&1 || true; return 0;;

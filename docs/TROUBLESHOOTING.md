@@ -9,6 +9,7 @@ First step, always: `aioc status` and `journalctl -u aioc -n 50 --no-pager`.
 | `requires a full-scope login token` | You used `claude setup-token`/`CLAUDE_CODE_OAUTH_TOKEN`. Use `claude auth login` (via `aioc link`). |
 | `Remote Control is disabled by your organization's policy` | Team/Enterprise: an Owner must enable the Remote Control toggle (Claude Code admin settings) and your role needs the remote-control permission. |
 | `Workspace not trusted` | The first run needs a terminal to accept the trust prompt: use `aioc link` (interactive), not the service. |
+| Conversation shows "Remote Control disconnected" while the service is running | The service accepts a limited number of simultaneous conversations (`--capacity`, default 2) and idle conversations that are still attached count. The log (`aioc logs`) shows `Capacity: 2/2`. Raise `AGENT_CAPACITY` in `/etc/aioc/ct.conf` (e.g. 4), run `aioc refresh`, and give the CT about 400 MB RAM per conversation (a conversation uses ~200 MB, the service ~120 MB). |
 | Session not visible in claude.ai/code | `systemctl status aioc`; check you are signed in with the same account; Remote Control must be reachable (outbound 443). |
 | Service restarts every ~15 s | Not linked yet or login expired: `aioc link` / `relink`. |
 | Wizard says a terminal is needed | Run it from a real shell (`pct enter` / console). With `curl | bash` the installer reattaches to `/dev/tty`; over non-interactive SSH use `ssh -t`. |
