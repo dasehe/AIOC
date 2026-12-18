@@ -6,10 +6,26 @@
 | What | Detail |
 |---|---|
 | Proxmox VE | 8.x or later (uses `pct`, `pveum`, the built-in firewall) |
-| Container | Debian 12/13 or Ubuntu LTS, *unprivileged*, 1 vCPU, **768 MB RAM** (Claude Code uses ~400–700 MB), 6–8 GB disk |
-| Claude account | **Pro, Max, Team or Enterprise**. Remote Control does not work with API keys or `claude setup-token`. On Team/Enterprise an *Owner* must enable the Remote Control toggle in Claude Code admin settings |
+| Container | Debian 12/13 or Ubuntu LTS, *unprivileged*, with internet access. See the minimum resources below |
+| Claude account (if you pick Claude) | **Pro, Max, Team or Enterprise**. Remote Control does not work with API keys or `claude setup-token`. On Team/Enterprise an *Owner* must enable the Remote Control toggle in Claude Code admin settings |
+| Antigravity account | A **Google account** with access to the Antigravity CLI. Remote Control must be available for it (an account or organisation setting can block it). Login: open the link on any device and paste the code |
 | Container network | Outbound HTTPS to `api.anthropic.com`, `claude.ai` (and the download hosts it redirects to), `github.com` / `raw.githubusercontent.com`, and the Debian package mirrors |
 | Clock | Synchronized (NTP) |
+
+
+### Minimum resources of the container
+
+| | Minimum | Recommended |
+|---|---|---|
+| vCPU | 1 | 2 |
+| RAM | 768 MB (one conversation) | **1–2 GB**: the service uses ~120 MB and every simultaneous conversation ~200 MB (Claude Code) |
+| Swap | none | 512 MB–1 GB |
+| Disk | 6 GB | 8–16 GB (Claude Code ~250 MB, Antigravity CLI ~370 MB, plus your memory, workspace and vault) |
+| Container type | unprivileged | unprivileged, `nesting=1` |
+| Network | outbound HTTPS (443) to the AI provider, DNS | plus the Proxmox API (8006) and SSH (22) if you give it access |
+| Simultaneous conversations | 2 (`AGENT_CAPACITY`) | raise it in `/etc/aioc/ct.conf` and give ~400 MB RAM per extra conversation |
+
+Each AI agent gets **its own Linux account** (`claude` for Claude Code, `agy` for Antigravity) with its own home, memory (`~/memory`), workspace (`~/work`) and instructions file. Only one agent runs at a time; the installer warns you if the container has less than 700 MB of RAM.
 
 ## 1. Create the container
 

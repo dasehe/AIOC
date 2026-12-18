@@ -10,16 +10,41 @@ CONF=$CONF_DIR/ct.conf
 TITLE="AIOC · AI Operations Center"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 trap 'echo "✗ Error at line $LINENO: $BASH_COMMAND" >&2' ERR
-die()  { echo "✗ $*" >&2; exit 1; }
-log()  { echo "▶ $*"; }
-warn() { echo "⚠ $*" >&2; }
+if [[ -t 1 ]]; then C_B=$'\e[1m'; C_C=$'\e[1;36m'; C_G=$'\e[1;32m'; C_Y=$'\e[1;33m'; C_R=$'\e[1;31m'; C_D=$'\e[2m'; C_0=$'\e[0m'; else C_B=""; C_C=""; C_G=""; C_Y=""; C_R=""; C_D=""; C_0=""; fi
+die()  { echo "${C_R}✗ $*${C_0}" >&2; exit 1; }
+log()  { echo "${C_C}▶${C_0} $*"; }
+ok()   { echo "${C_G}✓${C_0} $*"; }
+warn() { echo "${C_Y}⚠ $*${C_0}" >&2; }
+phase() { echo; echo "${C_B}${C_C}━━ $1 ━━${C_0}"; }   # big section header of the installation output
+export NEWT_COLORS='root=white,blue
+window=black,lightgray
+border=blue,lightgray
+shadow=black,black
+title=blue,lightgray
+button=black,lightgray
+actbutton=white,blue
+compactbutton=black,lightgray
+listbox=black,lightgray
+actlistbox=white,blue
+sellistbox=black,lightgray
+actsellistbox=white,blue
+checkbox=black,lightgray
+actcheckbox=white,blue
+entry=black,white
+label=black,lightgray
+textbox=black,lightgray
+acttextbox=white,blue
+helpline=white,blue
+roottext=white,blue-'
+BT="AIOC · AI Operations Center"
+step() { BT="AIOC · Step $1 of 6 · $2"; }   # shown at the top of the screen: where you are in the wizard
 
 cancel() { echo "Cancelled." >&2; exit 1; }
-yn()   { local d=(); [[ ${2:-y} == n ]] && d=(--defaultno); whiptail --title "$TITLE" "${d[@]}" --yesno "$1" 18 78; }
-inp()  { whiptail --title "$TITLE" --inputbox "$1" 12 78 "${2:-}" 3>&1 1>&2 2>&3 || cancel; }
-pass() { whiptail --title "$TITLE" --passwordbox "$1" 10 78 3>&1 1>&2 2>&3 || cancel; }
-msg()  { whiptail --title "$TITLE" --msgbox "$1" 20 78; }
-menu() { local m=$1 d=$2; shift 2; whiptail --title "$TITLE" --default-item "$d" --menu "$m" 22 80 8 "$@" 3>&1 1>&2 2>&3 || cancel; }
+yn()   { local d=(); [[ ${2:-y} == n ]] && d=(--defaultno); whiptail --backtitle "$BT" --title "$TITLE" "${d[@]}" --yesno "$1" 0 78; }
+inp()  { whiptail --backtitle "$BT" --title "$TITLE" --inputbox "$1" 12 78 "${2:-}" 3>&1 1>&2 2>&3 || cancel; }
+pass() { whiptail --backtitle "$BT" --title "$TITLE" --passwordbox "$1" 10 78 3>&1 1>&2 2>&3 || cancel; }
+msg()  { whiptail --backtitle "$BT" --title "$TITLE" --msgbox "$1" 0 78; }
+menu() { local m=$1 d=$2; shift 2; whiptail --backtitle "$BT" --title "$TITLE" --default-item "$d" --menu "$m" 22 80 8 "$@" 3>&1 1>&2 2>&3 || cancel; }
 onoff(){ [[ $1 == 1 ]] && echo ON || echo OFF; }
 PASSW=""; PVE_ADMIN_U=""; PVE_ADMIN_P=""
 declare -A SSH_PW=() SSH_ADM=() SSH_APW=() SSH_SUDO=()   # runtime only (never stored): passwords used once to install/create the SSH access
@@ -32,13 +57,17 @@ defaults() {
   AI_PROVIDER=claude; ENV_MODE=sandbox; PVE_LEVEL=none; PVE_HOSTS=""; PVE_PATH=/; LINK_MODE=remote; SSH_KEYS=no; SSH_TARGETS=""
   SEC_ASK=1; SEC_NOBYPASS=1; SEC_LOCKRULES=1; SEC_AUDIT=1; SEC_UPDATES=1; SEC_NETTOOLS=1; SEC_MEMORY=1; SEC_VAULT=1; VAULT_AUTO=1; VAULT_SAVE=1; AGENT_CAPACITY=2; LOCKDOWN=0; BYPASS=0; PVE_INSECURE=0; PVE_AUTH=token; PVE_USER=""; PVE_REALM=pve; PVE_GUIDED=0; PVE_NAME=""; PVE_GROUP=AI-Administrators; PVE_ROLE=""; PVE_EXTRA=""; LOCAL_AI=none; LOCAL_URL=""; LOCAL_MODEL=""
 }
-load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; }
+agent_user() { case ${AI_PROVIDER:-claude} in antigravity) echo agy;; *) echo claude;; esac; }   # each agent has its OWN Linux user, home, memory and workspace
+set_agent_vars() { AU=$(agent_user); AH=/home/$AU; AGENT_HOME=$AH/.local/bin; }
+load() { defaults; if [[ -f $CONF ]]; then source "$CONF"; fi; set_agent_vars; }
 save() { mkdir -p "$CONF_DIR"; for v in "${VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done >"$CONF"; chmod 600 "$CONF"; }
 need_installed() { [[ -f $CONF ]] || die "Not installed. Run: aioc install"; load; }
 preflight() {
   [[ $EUID -eq 0 ]] || die "Run as root inside the container"
   [[ -t 0 ]] || die "An interactive terminal is required"
   command -v apt-get >/dev/null || die "Debian/Ubuntu only"
+  local mem; mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  (( mem >= 700 )) || warn "This container has only ${mem} MB of RAM. Recommended: 1 GB (plus ~400 MB per extra simultaneous conversation); 768 MB is the minimum."
   command -v whiptail >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq whiptail; }
 }
 
@@ -66,8 +95,8 @@ sec_env() {
 }
 pve_guided_cfg() {
   PVE_AUTO=1; PVE_GUIDED=1; PVE_REALM=pam; PVE_PATH=/; PVE_AUTH=token; PVE_INSECURE=0
-  PVE_NAME=$(inp "Name of the user AIOC will create for Claude (Linux account + Proxmox @pam user):" "${PVE_NAME:-claude}")
-  [[ $PVE_NAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { msg "Invalid name (lowercase letters, digits, - and _). Using 'claude'."; PVE_NAME=claude; }
+  PVE_NAME=$(inp "Name of the user AIOC will create for Claude (Linux account + Proxmox @pam user):" "${PVE_NAME:-$AU}")
+  [[ $PVE_NAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { msg "Invalid name (lowercase letters, digits, - and _). Using '$AU'."; PVE_NAME=$AU; }
   PVE_GROUP=$(inp "Proxmox group that holds the permissions (created if missing):" "$PVE_GROUP")
   PVE_ROLE=$(menu "Permissions given to group $PVE_GROUP when it is created (an existing group is never changed):" "${PVE_ROLE:-Administrator}" \
     Administrator  "MAXIMUM: full admin on everything, like root" \
@@ -90,11 +119,11 @@ sec_pve() {
       pve "Proxmox VE authentication server: no Linux account (simplest)" \
       pam "Linux PAM: a real account on the Proxmox host (needed if you also want SSH logins to the host as that user)"); }
   case $(menu "Which Proxmox login will $(agent_label) use? (never root after this setup)" guided \
-    guided "GUIDED (recommended): you type a Proxmox admin login ONCE (e.g. root@pam); AIOC creates user claude@pam, group AI-Administrators, API token and SSH key" \
+    guided "GUIDED (recommended): you type a Proxmox admin login ONCE (e.g. root@pam); AIOC creates user $AU@pam, group AI-Administrators, API token and SSH key" \
     user  "An EXISTING Proxmox user + password that you already created with the permissions you want" \
     token "An EXISTING API token (user@pve!id=secret), or create one step by step (GUI/commands shown)" \
     auto  "Create it for me: AIOC makes the user + token using an ADMIN login you type once (never stored)") in
-    user)  PVE_AUTH=password; PVE_USER=$(inp "Proxmox user (realm included), e.g. claude@pve:" "$PVE_USER");;
+    user)  PVE_AUTH=password; PVE_USER=$(inp "Proxmox user (realm included), e.g. $AU@pve:" "$PVE_USER");;
     guided) pve_guided_cfg;;
     auto)  PVE_AUTO=1; ask_realm; PVE_PATH=$(inp "Scope of the new permissions: / (everything), /pool/NAME or /vms/ID:" "$PVE_PATH");;
     *)     ask_realm; PVE_PATH=$(inp "Scope of the token permissions: / (everything), /pool/NAME or /vms/ID (shown in the commands):" "$PVE_PATH");;
@@ -124,7 +153,7 @@ sec_ssh() {
           create)
             adm=$(inp "ADMIN account on $h used to create the user (root, or a user with sudo):" root)
             apw=$(pass "Password of $adm on $h (used once, not stored):")
-            nu=$(inp "Name of the NEW user AIOC will create on $h:" claude)
+            nu=$(inp "Name of the NEW user AIOC will create on $h:" $AU)
             if [[ ! $nu =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then msg "Invalid user name (lowercase letters, digits, - and _)."; continue; fi
             sd=0; if yn "Give '$nu' passwordless sudo (root-equivalent) on $h?\n\nYes = $(agent_label) can administer that machine fully. No = normal user; you can grant more later." "$([[ $ENV_MODE == full || $ENV_MODE == fullauto ]] && echo y || echo n)"; then sd=1; fi
             t=$nu@$h; SSH_ADM[$t]=$adm; SSH_APW[$t]=$apw; SSH_SUDO[$t]=$sd;;
@@ -148,7 +177,7 @@ sec_ssh() {
 }
 sec_menu() {
   local sel k
-  sel=$(whiptail --title "$TITLE" --separate-output --checklist \
+  sel=$(whiptail --backtitle "$BT" --title "$TITLE" --separate-output --checklist \
     "Security (ticked = on). Defaults are the recommended ones." 24 90 9 \
     ASK       "Claude asks for confirmation before acting"                         "$(onoff "$SEC_ASK")" \
     NOBYPASS  "Forbid 'bypass permissions' mode"                            "$(onoff "$SEC_NOBYPASS")" \
@@ -156,7 +185,7 @@ sec_menu() {
     AUDIT     "Audit log of Proxmox API calls (audit.log)"                "$(onoff "$SEC_AUDIT")" \
     UPDATES   "Automatic security updates"                         "$(onoff "$SEC_UPDATES")" \
     NETTOOLS  "Network tools (nmap, dig, nc, traceroute)"                  "$(onoff "$SEC_NETTOOLS")" \
-    MEMORY    "Persistent instructions and memory (/home/claude/memory)"       "$(onoff "$SEC_MEMORY")" \
+    MEMORY    "Persistent instructions and memory ($AH/memory)"       "$(onoff "$SEC_MEMORY")" \
     VAULT     "Credential vault: encrypted secrets, web-managed (recommended)"  "$(onoff "$SEC_VAULT")" \
     VAULTAUTO "Vault unlocks itself after a reboot (key kept in the CT)"        "$(onoff "$VAULT_AUTO")" \
     VAULTSAVE "The AI uses and fills the vault by itself, without asking each time" "$(onoff "$VAULT_SAVE")" \
@@ -181,12 +210,15 @@ sec_link() {
     manual "No service: you launch claude by hand")
 }
 summary() { cat <<EOF
-AI provider: $(provider_name) · Local AI: $LOCAL_AI${LOCAL_MODEL:+ ($LOCAL_MODEL @ $LOCAL_URL)}
-Environment: $ENV_MODE · Proxmox: $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
-SSH from the CT: $SSH_KEYS $SSH_TARGETS · Linking: $LINK_MODE
-Vault use by the AI without asking: $([[ $VAULT_SAVE == 1 && $SEC_VAULT == 1 ]] && echo YES || echo no)
-Security: confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY vault=$SEC_VAULT${SEC_VAULT:+ (auto-unlock=$VAULT_AUTO)}
-Allowed network is controlled by you (Proxmox firewall/VLAN).${PVE_HOSTS:+ Proxmox token: $([[ $PVE_AUTO == 1 ]] && echo 'created automatically with your admin login (not stored)' || { [[ $PVE_AUTH == password ]] && echo "login as $PVE_USER (password stored in the CT)" || echo 'you provide the token'; })}.
+ AI agent ...... $(provider_name)  (account: $AU)
+ Mode .......... $ENV_MODE · linking: $LINK_MODE
+ Proxmox ....... $PVE_LEVEL ${PVE_HOSTS:+($PVE_HOSTS, scope $PVE_PATH)}
+ SSH ........... $SSH_KEYS $SSH_TARGETS
+ Local AI ...... $LOCAL_AI${LOCAL_MODEL:+ ($LOCAL_MODEL @ $LOCAL_URL)}
+ Vault ......... $([[ $SEC_VAULT == 1 ]] && echo "on · AI uses it by itself: $([[ $VAULT_SAVE == 1 ]] && echo yes || echo no) · auto-unlock: $([[ $VAULT_AUTO == 1 ]] && echo yes || echo no)" || echo off)
+ Security ...... confirm=$SEC_ASK no-bypass=$SEC_NOBYPASS managed-rules=$SEC_LOCKRULES audit=$SEC_AUDIT updates=$SEC_UPDATES memory=$SEC_MEMORY
+
+ Network ........ allowed network is controlled by you (Proxmox firewall/VLAN).${PVE_HOSTS:+ Proxmox token: $([[ $PVE_AUTO == 1 ]] && echo 'created automatically with your admin login (not stored)' || { [[ $PVE_AUTH == password ]] && echo "login as $PVE_USER (password stored in the CT)" || echo 'you provide the token'; })}.
 EOF
 }
 
@@ -289,39 +321,43 @@ provision() {
   (( SEC_UPDATES ))  && pk+=" unattended-upgrades"
   (( SEC_VAULT ))    && pk+=" python3 python3-cryptography"
   # shellcheck disable=SC2086
-  apt-get install -y --no-install-recommends $pk
-  id claude    &>/dev/null || useradd -m -s /bin/bash claude
+  apt-get install -y -qq --no-install-recommends $pk >/dev/null   # quiet: the long package log only confused the screen
   id pvebridge &>/dev/null || useradd -r -m -d /var/lib/pvebridge -s /usr/sbin/nologin pvebridge
+  ensure_agent_user
   install -d -m 0750 -o root -g pvebridge "$CONF_DIR"
-  install -d -m 0750 -o pvebridge -g claude /var/log/aioc
-  install -d -m 0700 -o claude -g claude /etc/claude
-  install -d -o claude -g claude /home/claude/work /var/lib/aioc/work
   mkdir -p /usr/local/lib/aioc /etc/claude-code
-  echo 'claude ALL=(pvebridge) NOPASSWD: /usr/local/lib/aioc/pve-api-real' >/etc/sudoers.d/aioc
-  chmod 440 /etc/sudoers.d/aioc
   install_agent
 }
+ensure_agent_user() {   # the agent's own Linux account: home, workspace, shell PATH (idempotent)
+  id "$AU" &>/dev/null || useradd -m -s /bin/bash "$AU"
+  install -d -o "$AU" -g "$AU" "$AH/work" /var/lib/aioc/work
+  grep -q '.local/bin' "$AH/.bashrc" 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >>"$AH/.bashrc"
+  install -d -m 0750 -o pvebridge -g "$AU" /var/log/aioc
+  install -d -m 0700 -o "$AU" -g "$AU" /etc/claude
+  echo "$AU ALL=(pvebridge) NOPASSWD: /usr/local/lib/aioc/pve-api-real" >/etc/sudoers.d/aioc   # only the ACTIVE agent account may use pve-api
+  chmod 440 /etc/sudoers.d/aioc
+}
 install_agent() {   # installs ONLY the chosen agent; idempotent (a previously installed other agent is left alone)
-  grep -q '.local/bin' /home/claude/.bashrc 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >>/home/claude/.bashrc
   case $AI_PROVIDER in
     antigravity)
-      [[ -x $AGENT_HOME/agy ]] || su - claude -c 'curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors https://antigravity.google/cli/install.sh | bash'
+      [[ -x $AGENT_HOME/agy ]] || su - $AU -c 'curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors https://antigravity.google/cli/install.sh | bash'
       [[ -x $AGENT_HOME/agy ]] || die "Antigravity CLI (agy) was not installed"
       ln -sf $AGENT_HOME/agy /usr/local/bin/agy
-      loginctl enable-linger claude >/dev/null 2>&1 || true   # agy runs its remote-control daemon as a systemd user service
-      su - claude -c 'agy --version';;
+      loginctl enable-linger $AU >/dev/null 2>&1 || true   # agy runs its remote-control daemon as a systemd user service
+      su - $AU -c 'agy --version';;
     *)
-      [[ -x $AGENT_HOME/claude ]] || su - claude -c 'curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors https://claude.ai/install.sh | bash'
+      [[ -x $AGENT_HOME/claude ]] || su - $AU -c 'curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors https://claude.ai/install.sh | bash'
       ln -sf $AGENT_HOME/claude /usr/local/bin/claude
-      su - claude -c 'claude --version';;
+      su - $AU -c 'claude --version';;
   esac
 }
-agy_user_env() { echo "XDG_RUNTIME_DIR=/run/user/$(id -u claude)"; }
-agy_run() { runuser -u claude -- env HOME=/home/claude PATH="$AGENT_HOME:/usr/local/bin:/usr/bin:/bin" "$(agy_user_env)" "$@"; }
+agy_user_env() { echo "XDG_RUNTIME_DIR=/run/user/$(id -u agy)"; }
+AGY_BIN=/home/agy/.local/bin/agy
+agy_run() { id agy >/dev/null 2>&1 || return 1; runuser -u agy -- env HOME=/home/agy PATH="/home/agy/.local/bin:/usr/local/bin:/usr/bin:/bin" "$(agy_user_env)" "$@"; }
 
 apply_sudo() {
   if [[ ( $ENV_MODE == full || $ENV_MODE == fullauto ) && $LOCKDOWN != 1 ]]; then
-    echo 'claude ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/claude-full; chmod 440 /etc/sudoers.d/claude-full
+    echo "$AU ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/claude-full; chmod 440 /etc/sudoers.d/claude-full
   else
     rm -f /etc/sudoers.d/claude-full
   fi
@@ -329,11 +365,11 @@ apply_sudo() {
 
 write_memory() {
   (( SEC_MEMORY )) || return 0
-  install -d -o claude -g claude /home/claude/memory
-  if [[ ! -f /home/claude/memory/INSTRUCTIONS.md ]]; then
-    cat >/home/claude/memory/INSTRUCTIONS.md <<'EOF'
+  install -d -o $AU -g $AU $AH/memory
+  if [[ ! -f $AH/memory/INSTRUCTIONS.md ]]; then
+    cat >$AH/memory/INSTRUCTIONS.md <<EOF
 # User instructions (editable by the user)
-Claude loads this file at the start of every session. Only the user changes it; if asked to modify it, do so and confirm.
+$(agent_label) loads this file at the start of every session. Only the user changes it; if asked to modify it, do so and confirm.
 
 ## Default rules
 - Reply in the language the user writes in; be brief and technical, no greetings or recaps.
@@ -342,17 +378,17 @@ Claude loads this file at the start of every session. Only the user changes it; 
 - If something is not allowed by the environment (firewall, permissions), say so and propose alternatives; never try to bypass the limits.
 
 ## Memory
-- At the start of a session, read /home/claude/memory/MEMORY.md.
+- At the start of a session, read $AH/memory/MEMORY.md.
 - After a relevant task, update MEMORY.md with: what was done, where things live, decisions and pending items. Keep it concise (summarize and prune old entries).
 - Never store passwords, tokens or keys in memory.
 - Changing INSTRUCTIONS.md requires an explicit request from the user.
 
 ## User notes
-(add anything you want Claude to always know)
+(add anything you want $(agent_label) to always know)
 EOF
   fi
-  if [[ ! -f /home/claude/memory/MEMORY.md ]]; then
-    printf '# Claude memory (maintained by Claude)
+  if [[ ! -f $AH/memory/MEMORY.md ]]; then
+    printf '# %s memory (maintained by %s)
 
 ## Environment
 - Bridge container created on %s.
@@ -360,9 +396,9 @@ EOF
 ## Work done
 
 ## Pending
-' "$(date +%F)" >/home/claude/memory/MEMORY.md
+' "$(agent_label)" "$(agent_label)" "$(date +%F)" >$AH/memory/MEMORY.md
   fi
-  chown claude:claude /home/claude/memory/*.md; chmod 664 /home/claude/memory/*.md
+  chown $AU:$AU $AH/memory/*.md; chmod 664 $AH/memory/*.md
 }
 
 write_scripts() {
@@ -477,6 +513,7 @@ set -Eeuo pipefail
 . /etc/aioc/bridge.env
 arr() { if (( $# )); then printf '%s\n' "$@" | jq -R . | jq -s .; else echo '[]'; fi; }
 PROVIDER=${AI_PROVIDER:-claude}
+AU=${AGENT_USER:-claude}; AH=/home/$AU   # the agent's own account (Antigravity uses 'agy')
 allow=('Bash(ls:*)' 'Bash(pwd)' 'Bash(whoami)' 'Bash(ip:*)' 'Bash(ss:*)' 'Bash(df:*)' 'Bash(free:*)' 'Bash(uptime)' 'Bash(ping -c:*)')
 ask=(); deny=('Read(//etc/claude/**)')
 if [[ $ENV_MODE == full || $ENV_MODE == fullauto ]]; then
@@ -514,12 +551,12 @@ if [[ $PROVIDER == antigravity ]]; then
   [[ $PVE_LEVEL == none ]] || agy_allow+=('command(pve-api GET *)')
   [[ ${LOCAL_AI:-none} == none ]] || agy_allow+=('command(local-ai *)')
   [[ ${VAULT_SAVE:-0} != 1 ]] || agy_allow+=('command(vault set *)' 'command(vault exec *)' 'command(vault render *)')
-  if [[ $ENV_MODE == full || $ENV_MODE == fullauto ]]; then agy_allow=('command(*)' 'write_file(*)'); else agy_allow+=('write_file(/home/claude/work/*)' 'write_file(/home/claude/memory/*)'); fi
-  d=/home/claude/.gemini/antigravity-cli; install -d -o claude -g claude /home/claude/.gemini "$d"
+  if [[ $ENV_MODE == full || $ENV_MODE == fullauto ]]; then agy_allow=('command(*)' 'write_file(*)'); else agy_allow+=("write_file($AH/work/*)" "write_file($AH/memory/*)"); fi
+  d=$AH/.gemini/antigravity-cli; install -d -o $AU -g $AU $AH/.gemini "$d"
   [[ -s $d/settings.json ]] || echo '{}' >"$d/settings.json"
   jq --argjson a "$(arr "${agy_allow[@]}")" '.permissions.allow=$a' "$d/settings.json" >"$d/settings.json.new" && mv "$d/settings.json.new" "$d/settings.json"
-  chown claude:claude "$d/settings.json"
-  OUT=/home/claude/.gemini/GEMINI.md
+  chown $AU:$AU "$d/settings.json"
+  OUT=$AH/.gemini/GEMINI.md
 else
   OUT=/etc/claude-code/CLAUDE.md
 fi
@@ -576,17 +613,17 @@ if [[ ${VAULT_SAVE:-0} == 1 ]]; then cat >>"$OUT" <<'EOF'
   - Use stored secrets to act with vault_run / `vault exec`: no need to ask to use them, but follow each entry's rules and the global rules. Deleting an entry or revealing a secret (`--reveal`) still needs the owner's explicit request.
 EOF
 fi
-if [[ ${MEMORY:-1} == 1 ]]; then cat >>"$OUT" <<'EOF'
+if [[ ${MEMORY:-1} == 1 ]]; then cat >>"$OUT" <<EOF
 
 # User instructions and memory
-@/home/claude/memory/INSTRUCTIONS.md
-Also read /home/claude/memory/MEMORY.md at the start and update it after relevant tasks (as described in INSTRUCTIONS.md).
+@$AH/memory/INSTRUCTIONS.md
+Also read $AH/memory/MEMORY.md at the start and update it after relevant tasks (as described in INSTRUCTIONS.md).
 EOF
 fi
 chmod 644 "$OUT"
 if [[ $PROVIDER == antigravity ]]; then
-  sed -i -e 's|^@/home/claude/memory/INSTRUCTIONS.md|Read /home/claude/memory/INSTRUCTIONS.md and follow it.|' -e '/^- `local-ai agent/d' "$OUT"
-  chown claude:claude "$OUT"
+  sed -i -e "s|^@$AH/memory/INSTRUCTIONS.md|Read $AH/memory/INSTRUCTIONS.md and follow it.|" -e '/^- `local-ai agent/d' "$OUT"
+  chown $AU:$AU "$OUT"
 fi
 EOS
   chmod 755 /usr/local/lib/aioc/pve-api-real /usr/local/lib/aioc/gen-settings.sh /usr/local/bin/pve-api /usr/local/bin/local-ai
@@ -596,6 +633,7 @@ write_env() {
   ( umask 077; cat >"$CONF_DIR/bridge.env" <<EOF
 ENV_MODE=$ENV_MODE
 AI_PROVIDER=$AI_PROVIDER
+AGENT_USER=$AU
 PVE_LEVEL=$PVE_LEVEL
 MEMORY=$SEC_MEMORY
 NETMODE=external
@@ -637,7 +675,7 @@ write_unit() {
     esac
   else
     # only one agent may be active: make sure an Antigravity daemon from a previous setup is stopped
-    if [[ -x $AGENT_HOME/agy ]]; then agy_run agy remote-control stop >/dev/null 2>&1 || true; fi
+    if [[ -x $AGY_BIN ]]; then agy_run agy remote-control stop >/dev/null 2>&1 || true; fi
     case $LINK_MODE in
       remote) ex="$AGENT_HOME/claude remote-control --name $(hostname) --capacity ${AGENT_CAPACITY:-2}"
               if [[ $BYPASS == 1 || $ENV_MODE == fullauto ]]; then ex+=" --permission-mode bypassPermissions"; elif (( SEC_ASK )); then ex+=" --permission-mode default"; fi;;
@@ -647,7 +685,7 @@ write_unit() {
   fi
   local vl=""; (( SEC_VAULT )) && vl=" vaultd.service"
   # Antigravity's daemon is a systemd USER service: it needs the user manager up at boot (linger) with nobody logged in
-  [[ $AI_PROVIDER != antigravity ]] || { loginctl enable-linger claude >/dev/null 2>&1 || true; vl+=" user@$(id -u claude).service"; }   # soft ordering only: a locked or failed vault must never stop the agent from starting
+  [[ $AI_PROVIDER != antigravity ]] || { loginctl enable-linger $AU >/dev/null 2>&1 || true; vl+=" user@$(id -u $AU).service"; }   # soft ordering only: a locked or failed vault must never stop the agent from starting
   cat >/etc/systemd/system/aioc.service <<EOF
 [Unit]
 Description=AIOC $(provider_name) ($LINK_MODE)
@@ -655,10 +693,10 @@ After=network-online.target$vl
 Wants=network-online.target$vl
 
 [Service]
-User=claude
-Group=claude
-WorkingDirectory=/home/claude/work
-Environment=HOME=/home/claude
+User=$AU
+Group=$AU
+WorkingDirectory=$AH/work
+Environment=HOME=$AH
 $ev
 $typ
 ExecStart=$ex
@@ -673,7 +711,7 @@ EOF
   systemctl daemon-reload
 }
 
-ensure_ct_key() { su - claude -c "mkdir -p ~/.ssh && chmod 700 ~/.ssh && { [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C 'aioc@$(hostname)' -f ~/.ssh/id_ed25519; }"; }
+ensure_ct_key() { su - $AU -c "mkdir -p ~/.ssh && chmod 700 ~/.ssh && { [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C 'aioc@$(hostname)' -f ~/.ssh/id_ed25519; }"; }
 ssh_remote_script() {  # ssh_remote_script NAME PUB SUDO -> script that creates the user, installs the key (and sudo)
   cat <<EOF
 set -e
@@ -691,7 +729,7 @@ EOF
 ssh_admin() {  # ssh_admin ADMIN HOST PASSWORD   (script on stdin; runs as root, via sudo if ADMIN is not root)
   local b64 cmd; b64=$(base64 -w0)
   cmd="s=\$(echo $b64 | base64 -d); if [ \"\$(id -u)\" = 0 ]; then bash -c \"\$s\"; else sudo -S -p '' bash -c \"\$s\"; fi"
-  printf '%s\n' "$3" | SSHPASS=$3 sshpass -e ssh -o UserKnownHostsFile=/home/claude/.ssh/known_hosts -o StrictHostKeyChecking=yes -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no -o ConnectTimeout=10 "$1@$2" "$cmd"
+  printf '%s\n' "$3" | SSHPASS=$3 sshpass -e ssh -o UserKnownHostsFile=$AH/.ssh/known_hosts -o StrictHostKeyChecking=yes -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no -o ConnectTimeout=10 "$1@$2" "$cmd"
 }
 ssh_remote_pve_script() {  # NAME GROUP ROLE TOKENID -> creates group/user/ACL/token on a Proxmox host, prints token JSON and the CA
   local privs=""; case $3 in ClaudeOperator) privs=$PRIV_OP;; ClaudeAdmin) privs=$PRIV_AD;; esac
@@ -741,19 +779,19 @@ ssh_proxmox_remote() {  # ssh_proxmox_remote ADMIN HOST PASSWORD NAME -> provisi
 }
 setup_ssh() {
   [[ $SSH_KEYS == yes ]] || { SSH_PW=(); SSH_ADM=(); SSH_APW=(); SSH_SUDO=(); return 0; }
-  local t h u keys fp pub adm isp newpve=0 res=() failed=0 err=$T/ssherr kh=/home/claude/.ssh/known_hosts
+  local t h u keys fp pub adm isp newpve=0 res=() failed=0 err=$T/ssherr kh=$AH/.ssh/known_hosts
   ensure_ct_key
-  su - claude -c "umask 077; touch ~/.ssh/known_hosts ~/.ssh/config; grep -q 'StrictHostKeyChecking yes' ~/.ssh/config || printf '\nHost *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n' >> ~/.ssh/config"
+  su - $AU -c "umask 077; touch ~/.ssh/known_hosts ~/.ssh/config; grep -q 'StrictHostKeyChecking yes' ~/.ssh/config || printf '\nHost *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n' >> ~/.ssh/config"
   if (( ${#SSH_PW[@]} + ${#SSH_ADM[@]} )) && ! command -v sshpass >/dev/null; then apt-get install -y -qq sshpass >/dev/null || warn "Could not install sshpass: add the key by hand"; fi
-  pub=$(cat /home/claude/.ssh/id_ed25519.pub)
+  pub=$(cat $AH/.ssh/id_ed25519.pub)
   for t in $SSH_TARGETS; do
     h=${t#*@}; u=${t%@*}
-    if ! su - claude -c "ssh-keygen -F '$h' >/dev/null 2>&1"; then    # pin the host key (all key types), confirm the fingerprint
+    if ! su - $AU -c "ssh-keygen -F '$h' >/dev/null 2>&1"; then    # pin the host key (all key types), confirm the fingerprint
       keys=$(ssh-keyscan -T 6 "$h" 2>/dev/null | grep -v '^#' || true)
       if [[ -z $keys ]]; then res+=("✗ $t: cannot read the SSH host key (is SSH running on $h, and does the firewall allow port 22 from this CT?)"); failed=1; continue; fi
       fp=$(ssh-keygen -lf - <<<"$keys" 2>/dev/null || true)
       if ! yn "Trust the SSH host key of $h?\n\n$fp\n\n(Compare on that machine with: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub, or just accept on your own LAN.)" y; then res+=("✗ $t: skipped (host key not trusted)"); failed=1; continue; fi
-      printf '%s\n' "$keys" >>"$kh"; chown claude:claude "$kh"
+      printf '%s\n' "$keys" >>"$kh"; chown $AU:$AU "$kh"
     fi
     if [[ -n ${SSH_ADM[$t]:-} ]]; then
       adm=${SSH_ADM[$t]}
@@ -766,27 +804,27 @@ setup_ssh() {
         fi
       else res+=("✗ $t: could not create the user using $adm@$h: $(tail -n 1 "$err" 2>/dev/null)"); failed=1; continue; fi
     elif [[ -n ${SSH_PW[$t]:-} ]]; then
-      if ! SSHPASS=${SSH_PW[$t]} HOME=/home/claude runuser -p -u claude -- sshpass -e ssh-copy-id -i /home/claude/.ssh/id_ed25519.pub -o StrictHostKeyChecking=yes -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no "$t" >/dev/null 2>"$err"; then
+      if ! SSHPASS=${SSH_PW[$t]} HOME=$AH runuser -p -u $AU -- sshpass -e ssh-copy-id -i $AH/.ssh/id_ed25519.pub -o StrictHostKeyChecking=yes -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no "$t" >/dev/null 2>"$err"; then
         res+=("✗ $t: could not install the key: $(tail -n 1 "$err" 2>/dev/null)"); failed=1; continue
       fi
     fi
-    if su - claude -c "ssh -o BatchMode=yes -o ConnectTimeout=8 '$t' true" >/dev/null 2>&1; then res+=("✓ $t: key login works")
+    if su - $AU -c "ssh -o BatchMode=yes -o ConnectTimeout=8 '$t' true" >/dev/null 2>&1; then res+=("✓ $t: key login works")
     else res+=("✗ $t: key login does not work yet (add the public key below by hand)"); failed=1; fi
   done
   SSH_PW=(); SSH_ADM=(); SSH_APW=(); SSH_SUDO=()
   if (( newpve )); then save; write_env; fi
   echo; echo "── SSH targets ──"; printf '%s\n' "${res[@]}"
-  echo; echo "Public key of this CT (to add by hand where needed):"; cat /home/claude/.ssh/id_ed25519.pub
+  echo; echo "Public key of this CT (to add by hand where needed):"; cat $AH/.ssh/id_ed25519.pub
   echo "Recommended authorized_keys prefix: no-agent-forwarding,no-port-forwarding,no-X11-forwarding (CT IP changes with DHCP, so 'from=' is optional)"
   if (( failed )) && [[ -t 0 ]]; then read -rp "Some targets failed (see above). Press Enter to continue… " _ </dev/tty || true; fi
 }
 write_local() {
-  local d=/home/claude/.config/aioc f=/home/claude/.config/aioc/local.env old=""
-  install -d -m 0700 -o claude -g claude /home/claude/.config "$d"
+  local d=$AH/.config/aioc f=$AH/.config/aioc/local.env old=""
+  install -d -m 0700 -o $AU -g $AU $AH/.config "$d"
   [[ -f $f ]] && old=$(sed -n "s/^LOCAL_TOKEN=//p" "$f" | tr -d "'")
   if [[ $LOCAL_AI == none ]]; then rm -f "$f"; return 0; fi
   ( umask 077; printf 'LOCAL_AI=%s\nLOCAL_URL=%q\nLOCAL_MODEL=%q\nLOCAL_TOKEN=%q\n' "$LOCAL_AI" "$LOCAL_URL" "$LOCAL_MODEL" "${LOCAL_TOKEN:-${old:-local}}" >"$f" )
-  chown claude:claude "$f"
+  chown $AU:$AU "$f"
 }
 # ───────────── Credential vault ─────────────
 # Encrypted secret store (vault/): web UI for the owner, CLI + MCP tools for the agent and services.
@@ -823,7 +861,7 @@ setup_vault() {
   [[ -f $VAULT_SRC/vaultd.py ]] || { warn "vault/ is missing from the repo: credential vault skipped"; return 0; }
   log "Setting up the credential vault…"
   id vault &>/dev/null || useradd -r -M -d /var/lib/vault -s /usr/sbin/nologin vault
-  usermod -aG claude vault
+  usermod -aG $AU vault
   install -d -m 755 /opt/vault /opt/vault/web /opt/vault/i18n /opt/vault/host /etc/vault
   install -m 755 "$VAULT_SRC"/vaultd.py "$VAULT_SRC"/vault "$VAULT_SRC"/vault-mcp "$VAULT_SRC"/vaultclient.py /opt/vault/
   install -m 644 "$VAULT_SRC"/web/* /opt/vault/web/
@@ -838,9 +876,13 @@ setup_vault() {
     chown vault:vault /etc/vault/tls.key; chmod 600 /etc/vault/tls.key; chmod 644 /etc/vault/tls.crt
   fi
   if [[ ! -f /etc/vault/config.json ]]; then   # created once: later runs keep your edits (language, allowed networks, port)
-    jq -n --argjson nets "$(vault_nets)" --arg lang "$(l=${LANG:-en}; echo "${l%%_*}")" '{bind:"0.0.0.0",port:8443,allow:$nets,cert:"/etc/vault/tls.crt",key:"/etc/vault/tls.key",
-       data:"/var/lib/vault",socket:"/run/vault/vault.sock",socket_group:"claude",agent_user:"claude",web:"/opt/vault/web",session_minutes:30,lang:(if $lang=="es" then "es" else "en" end)}' >/etc/vault/config.json
+    jq -n --argjson nets "$(vault_nets)" --arg au "$AU" --arg lang "$(l=${LANG:-en}; echo "${l%%_*}")" '{bind:"0.0.0.0",port:8443,allow:$nets,cert:"/etc/vault/tls.crt",key:"/etc/vault/tls.key",
+       data:"/var/lib/vault",socket:"/run/vault/vault.sock",socket_group:$au,agent_user:$au,web:"/opt/vault/web",session_minutes:30,lang:(if $lang=="es" then "es" else "en" end)}' >/etc/vault/config.json
     chmod 644 /etc/vault/config.json
+  elif [[ $(jq -r '.agent_user // "claude"' /etc/vault/config.json) != "$AU" ]]; then   # the active agent changed: the vault serves ITS account now
+    jq --arg au "$AU" '.socket_group=$au | .agent_user=$au' /etc/vault/config.json >"$T/vcfg" && cat "$T/vcfg" >/etc/vault/config.json
+    systemctl restart vaultd >/dev/null 2>&1 || true
+    warn "Vault: the agent account is now '$AU' (uid $(id -u "$AU")). An existing vault keeps its access policy: add a service for that uid in the web UI (Policy) and run 'aioc vault auto on' to let it unlock after a reboot. Until then '$AU' sees no entries."
   fi
   echo 'd /run/vault-key 0750 vault vault -' >/etc/tmpfiles.d/vault-key.conf; systemd-tmpfiles --create /etc/tmpfiles.d/vault-key.conf
   cat >/etc/systemd/system/vaultd.service <<'EOF'
@@ -876,15 +918,15 @@ EOF
   for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -S /run/vault/vault.sock ]] && break; sleep 1; done
   if ! vault_created && [[ -n $VAULT_PW ]]; then
     local mode=no; (( VAULT_AUTO )) && mode=local
-    if printf '%s' "$VAULT_PW" | /opt/vault/vault init --agent-unlock "$mode" --uids "$(id -u claude)"; then log "Vault created (agent unlock: $mode)."; else warn "Could not create the vault now: create it in the web UI ('aioc vault url')."; fi
+    if printf '%s' "$VAULT_PW" | /opt/vault/vault init --agent-unlock "$mode" --uids "$(id -u $AU)"; then log "Vault created (agent unlock: $mode)."; else warn "Could not create the vault now: create it in the web UI ('aioc vault url')."; fi
   fi
   VAULT_PW=""
   vault_created || log "The vault has no passphrase yet: create it at $(vault_url) (or run: aioc vault init)."
   # let the agent use the vault natively (MCP tools); every installed agent gets it
-  if [[ -x $AGENT_HOME/claude ]]; then
+  if [[ -x /home/claude/.local/bin/claude ]]; then
     su - claude -c 'claude mcp get vault >/dev/null 2>&1 || claude mcp add --scope user vault -- /usr/local/bin/vault-mcp' >/dev/null 2>&1 || warn "Could not register the vault MCP server with Claude Code (the 'vault' CLI still works)."
   fi
-  if [[ -x $AGENT_HOME/agy ]]; then
+  if [[ -x $AGY_BIN ]]; then
     agy_run agy mcp add vault /usr/local/bin/vault-mcp >/dev/null 2>&1 || warn "Could not register the vault MCP server with Antigravity (the 'vault' CLI still works)."
   fi
 }
@@ -908,11 +950,11 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
       a=$(pass "Master passphrase (12+ characters, asked once, never stored):") || cancel
       b=$(pass "Repeat the passphrase:") || cancel
       [[ $a == "$b" && ${#a} -ge 12 ]] || die "The passphrases differ or are shorter than 12 characters."
-      printf '%s' "$a" | "$VAULT_BIN" init --agent-unlock "$([[ $VAULT_AUTO == 1 ]] && echo local || echo no)" --uids "$(id -u claude)";;
+      printf '%s' "$a" | "$VAULT_BIN" init --agent-unlock "$([[ $VAULT_AUTO == 1 ]] && echo local || echo no)" --uids "$(id -u $AU)";;
     auto)
       case ${2:-} in
         on|off) preflight; local a; a=$(pass "Master passphrase (to confirm):") || cancel
-                printf '%s' "$a" | "$VAULT_BIN" agent "$([[ $2 == on ]] && echo enable || echo disable)" --uids "$(id -u claude)"
+                printf '%s' "$a" | "$VAULT_BIN" agent "$([[ $2 == on ]] && echo enable || echo disable)" --uids "$(id -u $AU)"
                 VAULT_AUTO=$([[ $2 == on ]] && echo 1 || echo 0); save;;
         *) die "Usage: aioc vault auto on|off";;
       esac;;
@@ -930,6 +972,7 @@ do_vault() {  # aioc vault [status|url|restart|logs|init|auto on|off|remove]
 
 apply_all() {
   fetch_ca; get_token
+  ensure_agent_user
   [[ -x $AGENT_HOME/$(agent_bin) ]] || { log "Installing $(provider_name)…"; install_agent; }
   write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; setup_ssh
   if [[ $LINK_MODE != manual && $(systemctl is-enabled aioc 2>/dev/null || true) == enabled ]]; then systemctl restart aioc; fi
@@ -962,7 +1005,6 @@ sec_fullauto() {  # FULL AUTO: no restrictions; returns 1 if the user does not a
 provider_name() { case $AI_PROVIDER in claude) echo "Anthropic Claude (Claude Code)";; antigravity) echo "Google Antigravity (agy CLI)";; *) echo "$AI_PROVIDER";; esac; }
 agent_label()   { case $AI_PROVIDER in antigravity) echo "Antigravity";; *) echo "Claude";; esac; }
 agent_bin()     { case $AI_PROVIDER in antigravity) echo agy;; *) echo claude;; esac; }
-AGENT_HOME=/home/claude/.local/bin
 choose_provider() {
   local p old=${AI_PROVIDER:-}
   msg "ONE AGENT AT A TIME\n\nAIOC can run Claude Code (Anthropic) or Antigravity (Google). The installation process is the same for both.\n\nOnly ONE of them can be active at a time: the one you choose is installed and started. If you switch later with 'aioc reconfigure', the other one is stopped (its files and login are kept, nothing is deleted) and the chosen one takes over its place."
@@ -974,8 +1016,8 @@ choose_provider() {
       openai      "OpenAI: Codex CLI                               (coming soon)" \
       local       "Local model: Ollama / LM Studio on your LAN     (coming soon)")
     case $p in
-      claude)      AI_PROVIDER=claude; break;;
-      antigravity) AI_PROVIDER=antigravity
+      claude)      AI_PROVIDER=claude; set_agent_vars; break;;
+      antigravity) AI_PROVIDER=antigravity; set_agent_vars
         msg "ANTIGRAVITY: what is different\n\n- Linking: Remote Control or manual (no self-hosted runner).\n- Guard rails: Antigravity only has ALLOW rules (no deny/ask lists and no locked system policy). SANDBOX/FULL restrict by allow-list; FULL and FULL AUTO allow all commands. The real wall is the Proxmox firewall.\n- 'local-ai agent' and 'aioc bypass' are Claude-only.\n- Login: Google account (a link to open on any device, paste the code back)."
         break;;
       *) msg "$p support is coming soon.\n\nPick Claude or Antigravity to continue.";;
@@ -1000,7 +1042,7 @@ sec_local() {
   LOCAL_URL=$(inp "URL of the $b server (it must listen on the LAN, not only on localhost; Ollama: OLLAMA_HOST=0.0.0.0):" "$def"); LOCAL_URL=${LOCAL_URL%/}
   tok=$(pass "API token if the server requires one (LM Studio 'Require Authentication'). Empty = none / keep current:")
   [[ -z $tok ]] || LOCAL_TOKEN=$tok
-  [[ -n $tok ]] || tok=$(sed -n 's/^LOCAL_TOKEN=//p' /home/claude/.config/aioc/local.env 2>/dev/null | tr -d "'" || true)
+  [[ -n $tok ]] || tok=$(sed -n 's/^LOCAL_TOKEN=//p' $AH/.config/aioc/local.env 2>/dev/null | tr -d "'" || true)
   command -v jq >/dev/null || apt-get install -y -qq jq curl >/dev/null
   mods=$(local_models "$LOCAL_URL" "$tok")
   if [[ -n $mods ]]; then
@@ -1011,11 +1053,36 @@ sec_local() {
     LOCAL_MODEL=$(inp "Model name (e.g. qwen3-coder, gpt-oss:20b):" "$LOCAL_MODEL")
   fi
 }
+done_screen() {   # $1 = 1 when the account was linked during the install
+  local ip site; ip=$(hostname -I | awk '{print $1}')
+  site=$([[ $AI_PROVIDER == antigravity ]] && echo "antigravity.google.com" || echo "claude.ai/code")
+  echo; echo "${C_B}${C_G}╔══════════════════════════════════════════════════════════════╗${C_0}"
+  echo "${C_B}${C_G}║   AIOC IS READY                                              ║${C_0}"
+  echo "${C_B}${C_G}╚══════════════════════════════════════════════════════════════╝${C_0}"
+  echo " ${C_B}AI agent${C_0} ...... $(provider_name)"
+  echo " ${C_B}Linux account${C_0} . $AU   (workspace $AH/work · memory $AH/memory)"
+  echo " ${C_B}Service${C_0} ....... aioc: $(systemctl is-active aioc 2>/dev/null || true)$([[ $LINK_MODE == manual ]] && echo ' (manual mode: no service)')"
+  if (( ${SEC_VAULT:-0} )); then echo " ${C_B}Vault${C_0} ......... https://$ip:$(jq -r .port /etc/vault/config.json 2>/dev/null || echo 8443)   ($([[ $VAULT_SAVE == 1 ]] && echo 'the AI fills and uses it by itself' || echo 'the AI asks before using it'))"; fi
+  echo
+  echo " ${C_B}What now${C_0}"
+  if [[ ${1:-0} == 1 ]]; then echo "   1. Open ${C_C}$site${C_0} and look for the session '$(hostname)'."
+  elif [[ $LINK_MODE == manual ]]; then echo "   1. Start it by hand: ${C_C}su - $AU${C_0}, then ${C_C}$(agent_bin)${C_0}."
+  else echo "   1. Link your account: ${C_C}aioc link${C_0}"; fi
+  (( ${SEC_VAULT:-0} )) && echo "   2. Open the vault page above, accept the certificate and check your passphrase."
+  echo "   3. Tell the agent what to do; it keeps its notes in $AH/memory."
+  echo
+  echo " ${C_D}Everyday commands: aioc status · logs · restart · reconfigure · backup · update · vault · uninstall${C_0}"
+  echo " ${C_D}Only one agent runs at a time. Switch with: aioc reconfigure${C_0}"
+}
 do_install() {
   preflight; load
   [[ ! -f $CONF ]] || die "Already installed. Use: aioc reconfigure | uninstall"
+  BT="AIOC · AI Operations Center · Installer"
+  msg "WELCOME TO AIOC\n\nThis installs an AI agent in this container in 6 steps:\n\n  1  AI agent     Claude or Antigravity\n  2  Mode         how much freedom it gets\n  3  Access       Proxmox and other machines (optional)\n  4  Local AI     Ollama / LM Studio (optional)\n  5  Vault        encrypted store for passwords and keys\n  6  Confirm      review, then install (about 3 minutes)\n\nNothing changes until step 6.\nNeeds: Debian 12/13 or Ubuntu LTS, unprivileged CT, 1 vCPU,\n1 GB RAM, 8 GB disk, internet."
+  step 1 "AI agent"
   choose_provider
   msg "AIOC sets up $(provider_name) inside this container.\n\nThe allowed network is managed by you (Proxmox firewall/VLAN). If you pick Proxmox access, the installer can create the API user and token for you (it asks for an admin login once, never stored).\n\nYou can change everything later with: aioc reconfigure"
+  step 2 "Mode"
   local mode
   mode=$(menu "Choose the mode for this container:" sandbox \
     sandbox "SANDBOX: $(agent_label) works only inside this CT. No Proxmox, no access to your machines. Internet only to download tools, and only when you approve each one." \
@@ -1024,16 +1091,25 @@ do_install() {
   case $mode in
     sandbox) ENV_MODE=sandbox; SEC_ASK=1; PVE_LEVEL=none; SSH_KEYS=no; SSH_TARGETS=""; PVE_EXTRA=""; LINK_MODE=remote
              msg "SANDBOX: $(agent_label) can work freely inside this CT, but its permissions ask you before anything that can reach the network (downloads, package installs, web) and it has no sudo, no SSH and no Proxmox.\n\nThese are guard rails inside the CT. The real wall is the Proxmox firewall on this CT: see docs/INSTALL.md section 6 to cut it off from your LAN.";;
-    full)    sec_full;;
-    fullauto) sec_fullauto || cancel;;
+    full)    step 3 "Access"; sec_full;;
+    fullauto) step 3 "Access"; sec_fullauto || cancel;;
   esac
+  step 4 "Local AI"
   if yn "LOCAL AI (optional)\n\nDo you have Ollama or LM Studio on your network?\n\n$(agent_label) will be able to hand tasks to it ('local-ai'), using your own hardware, and the local model can work in this CT's workspace too." n; then sec_local; fi
+  step 5 "Vault"
   vault_ask_pass
   vault_ask_save
-  yn "Summary:\n\n$(summary)\n\nInstall?" y || cancel
-  save; provision; apply_all
-  if [[ $LINK_MODE != manual ]] && yn "Link your $(agent_label) account now?" y; then do_link; fi
-  echo; echo "Commands: aioc start | stop | restart | logs | status | link | relink | reconfigure | lockdown | unlock | pve-cmds | pve-revoke | memory | backup | restore | refresh | ssh-add | vault | bypass on|off | update | uninstall"
+  step 6 "Confirm"
+  yn "Review your choices:\n\n$(summary)\n\nInstall now?" y || cancel
+  BT="AIOC · AI Operations Center · Installing"
+  phase "1 of 3 · Packages and $(provider_name)"; save; provision
+  phase "2 of 3 · Configuration, vault and service"; apply_all
+  local linked=0
+  if [[ $LINK_MODE != manual ]]; then
+    phase "3 of 3 · Link your $(agent_label) account"
+    if yn "LINK YOUR ACCOUNT\n\nThe installation is done. The last step connects this container to your $(agent_label) account, so you can talk to it from $([[ $AI_PROVIDER == antigravity ]] && echo antigravity.google.com || echo "claude.ai/code or the app").\n\nYou will log in once. You can also do it later with: aioc link\n\nLink now?" y; then do_link && linked=1; fi
+  fi
+  done_screen "$linked"
 }
 
 do_service() {  # start | stop | restart | logs
@@ -1051,13 +1127,13 @@ link_agy() {
   case $LINK_MODE in
     remote)
       echo "1/2 Log in with your Google account: open the link it prints on any device, then paste the code here."
-      runuser -u claude -- env HOME=/home/claude PATH="$AGENT_HOME:/usr/local/bin:/usr/bin:/bin" bash -lc 'cd ~/work && agy login --no-browser' || true
+      runuser -u $AU -- env HOME=$AH PATH="$AGENT_HOME:/usr/local/bin:/usr/bin:/bin" bash -lc 'cd ~/work && agy login --no-browser' || true
       if ! agy_run agy login --status >/dev/null 2>&1; then warn "Not signed in yet: run 'aioc link' again."; return 1; fi
       echo; echo "2/2 Starting the service…"; systemctl enable --now aioc || true
       sleep 6; systemctl is-active aioc || true; agy_run agy remote-control status || true
       echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)')"
       echo; echo "Open antigravity.google.com with the same Google account and look for the instance '$(hostname)'.";;
-    manual) msg "Manual mode: run 'su - claude' then 'agy login --no-browser && agy'."; return 0;;
+    manual) msg "Manual mode: run 'su - $AU' then 'agy login --no-browser && agy'."; return 0;;
   esac
 }
 do_link() {
@@ -1066,29 +1142,29 @@ do_link() {
   case $LINK_MODE in
     remote)
       echo "1/3 Log in (choose claude.ai):"
-      runuser -u claude -- bash -lc 'cd ~/work && claude auth login'
+      runuser -u $AU -- bash -lc 'cd ~/work && claude auth login'
       systemctl enable aioc >/dev/null 2>&1 || true   # autostart symlink first: it must exist even if this script is interrupted
       echo; echo "2/3 Accept the prompts. Once it says 'Connected' this step closes by itself (or press Ctrl+C once)."
       trap 'echo' INT   # Ctrl+C stops claude below, but not this script (children still get the signal)
-      local rc_cmd="cd ~/work && claude remote-control --name $(hostname)" rc_log w=""; rc_log=$(mktemp /tmp/aioc-rc.XXXXXX); chown claude "$rc_log"
+      local rc_cmd="cd ~/work && claude remote-control --name $(hostname)" rc_log w=""; rc_log=$(mktemp /tmp/aioc-rc.XXXXXX); chown $AU "$rc_log"
       if command -v script >/dev/null 2>&1; then
         # once the session says "Connected", stop this setup session automatically (the service takes over)
         ( for _ in $(seq 600); do
             if grep -aq 'Connected' "$rc_log" 2>/dev/null; then sleep 4; pkill -INT -f "claude remote-control --name" || true; break; fi
             sleep 1
           done ) & w=$!
-        runuser -u claude -- script -qefc "bash -lc '$rc_cmd'" "$rc_log" || true
+        runuser -u $AU -- script -qefc "bash -lc '$rc_cmd'" "$rc_log" || true
         kill "$w" 2>/dev/null || true; rm -f "$rc_log"
       else
-        runuser -u claude -- bash -lc "$rc_cmd" || true
+        runuser -u $AU -- bash -lc "$rc_cmd" || true
       fi
       trap - INT
       echo; echo "3/3 Starting the service…"; systemctl enable --now aioc;;
     runner)
       local s; s=$(pass "Paste the environment key (Admin settings > Cloud environments > Self-hosted):")
-      ( umask 077; printf '%s' "$s" >/etc/claude/environment-secret ); chown claude:claude /etc/claude/environment-secret
+      ( umask 077; printf '%s' "$s" >/etc/claude/environment-secret ); chown $AU:$AU /etc/claude/environment-secret
       systemctl enable --now aioc;;
-    manual) msg "Manual mode: run 'su - claude' then 'claude auth login && claude'."; return 0;;
+    manual) msg "Manual mode: run 'su - $AU' then 'claude auth login && claude'."; return 0;;
   esac
   sleep 6; systemctl is-active aioc || true; journalctl -u aioc -n 15 --no-pager || true
   echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)')"
@@ -1099,12 +1175,12 @@ do_relink() {
   yn "This logs out the current $(agent_label) session and links again. Continue?" y || cancel
   systemctl stop aioc >/dev/null 2>&1 || true
   if [[ $AI_PROVIDER == antigravity ]]; then agy_run agy remote-control stop >/dev/null 2>&1 || true; agy_run agy logout || true
-  else runuser -u claude -- bash -lc 'claude auth logout' || true; fi
+  else runuser -u $AU -- bash -lc 'claude auth logout' || true; fi
   rm -f /etc/claude/environment-secret
   do_link
 }
 # ───────────── Proxmox auto-provision (admin login used once, never stored) ─────────────
-pve_uid()  { local n=${PVE_NAME:-claude-$(hostname)}; [[ $PVE_REALM == pam ]] && n=${n,,}; echo "$n@$PVE_REALM"; }
+pve_uid()  { local n=${PVE_NAME:-$AU-$(hostname)}; [[ $PVE_REALM == pam ]] && n=${n,,}; echo "$n@$PVE_REALM"; }
 pve_tid()  { local h; h=$(hostname); if (( PVE_GUIDED )); then echo "aioc-${h,,}"; else echo bridge; fi; }   # one token per CT when the user is shared
 pve_role() { [[ -z $PVE_ROLE ]] || { echo "$PVE_ROLE"; return; }; case $PVE_LEVEL in readonly) echo PVEAuditor;; operator) echo ClaudeOperator;; admin) echo ClaudeAdmin;; esac; }
 cfg_esc()  { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
@@ -1140,10 +1216,10 @@ pve_ssh_root() {  # run a command on the Proxmox host as root, with the admin pa
   local kh=$T/kh_pve
   SSHPASS=$PVE_ADMIN_P sshpass -e ssh -o UserKnownHostsFile="$kh" -o StrictHostKeyChecking=yes -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=8 "root@$PVE_H" "$@"
 }
-pve_install_key() {  # install this CT's public key on the Proxmox host account, and pin the host key for claude
+pve_install_key() {  # install this CT's public key on the Proxmox host account, and pin the host key for the agent user
   local name=$1 kh=$2 pub
   ensure_ct_key
-  pub=$(cat /home/claude/.ssh/id_ed25519.pub)
+  pub=$(cat $AH/.ssh/id_ed25519.pub)
   [[ $pub =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+\ [A-Za-z0-9@._-]+$ ]] || return 1
   pve_ssh_root 'bash -s' >/dev/null 2>"$T/pamerr" <<EOF || return 1
 h=\$(getent passwd $name | cut -d: -f6); install -d -m 700 -o $name -g $name "\$h/.ssh"
@@ -1151,7 +1227,7 @@ line='no-agent-forwarding,no-port-forwarding,no-X11-forwarding $pub'
 grep -qxF "\$line" "\$h/.ssh/authorized_keys" 2>/dev/null || echo "\$line" >>"\$h/.ssh/authorized_keys"
 chown $name:$name "\$h/.ssh/authorized_keys"; chmod 600 "\$h/.ssh/authorized_keys"
 EOF
-  cat "$kh" >>/home/claude/.ssh/known_hosts; chown claude:claude /home/claude/.ssh/known_hosts
+  cat "$kh" >>$AH/.ssh/known_hosts; chown $AU:$AU $AH/.ssh/known_hosts
   SSH_KEYS=yes; [[ " $SSH_TARGETS " == *" $name@$PVE_H "* ]] || SSH_TARGETS="${SSH_TARGETS:+$SSH_TARGETS }$name@$PVE_H"
   log "SSH key installed for $name@$PVE_H (the target is added to this CT's SSH targets)."
 }
@@ -1320,10 +1396,10 @@ do_status() {
   else echo -n "Internet (api.anthropic.com): "; curl -sS -m 6 -o /dev/null -w '%{http_code}\n' https://api.anthropic.com || echo FAILED; fi
   echo -n "Private-range probe 172.31.255.254:80 (should be blocked if your firewall restricts it): "
   if timeout 4 bash -c '</dev/tcp/172.31.255.254/80' 2>/dev/null; then echo "reachable"; else echo "not reachable"; fi
-  if [[ $PVE_LEVEL != none ]]; then echo -n "Proxmox API: "; su - claude -c 'pve-api GET /version' | tail -n 2 | tr '\n' ' '; echo; fi
-  if [[ $LOCAL_AI != none ]]; then echo -n "Local AI: "; su - claude -c 'local-ai test' 2>&1 | tail -n 1; fi
+  if [[ $PVE_LEVEL != none ]]; then echo -n "Proxmox API: "; su - $AU -c 'pve-api GET /version' | tail -n 2 | tr '\n' ' '; echo; fi
+  if [[ $LOCAL_AI != none ]]; then echo -n "Local AI: "; su - $AU -c 'local-ai test' 2>&1 | tail -n 1; fi
   echo "Autostart on boot: $(systemctl is-enabled aioc 2>/dev/null || echo 'NOT enabled (run: aioc start)') · restarts automatically if it stops"
-  [[ $AI_PROVIDER != antigravity ]] || echo "Starts at boot without anyone logged in (linger): $([[ -e /var/lib/systemd/linger/claude ]] && echo yes || echo 'NO: run loginctl enable-linger claude')"
+  [[ $AI_PROVIDER != antigravity ]] || echo "Starts at boot without anyone logged in (linger): $([[ -e /var/lib/systemd/linger/$AU ]] && echo yes || echo 'NO: run loginctl enable-linger $AU')"
   if (( SEC_VAULT )); then
     echo -n "Credential vault: service $(systemctl is-active vaultd 2>/dev/null || true) · "; "$VAULT_BIN" status 2>/dev/null | head -1 || echo "not reachable"
     if "$VAULT_BIN" status 2>/dev/null | grep -q -E "LOCKED|BLOQUEADA"; then echo "  (locked: the agent keeps working; unlock it at $(vault_url) or enable 'aioc vault auto on')"; fi
@@ -1397,12 +1473,12 @@ do_sshadd() {  # aioc ssh-add NEWUSER@HOST [--admin USER] [--no-sudo] --password
   yn() { return 0; }   # no screen here: the host key is pinned on first contact
   setup_ssh
   pw=""
-  if su - claude -c "ssh -o BatchMode=yes -o ConnectTimeout=8 '$t' true" >/dev/null 2>&1; then
+  if su - $AU -c "ssh -o BatchMode=yes -o ConnectTimeout=8 '$t' true" >/dev/null 2>&1; then
     save; keep_token; write_env
-    if [[ -f /home/claude/memory/MEMORY.md ]]; then
-      grep -q '^## SSH targets' /home/claude/memory/MEMORY.md || printf '\n## SSH targets\n' >>/home/claude/memory/MEMORY.md
-      echo "- $t (added $(date +%F) with aioc ssh-add; key login, no password stored)" >>/home/claude/memory/MEMORY.md
-      chown claude:claude /home/claude/memory/MEMORY.md
+    if [[ -f $AH/memory/MEMORY.md ]]; then
+      grep -q '^## SSH targets' $AH/memory/MEMORY.md || printf '\n## SSH targets\n' >>$AH/memory/MEMORY.md
+      echo "- $t (added $(date +%F) with aioc ssh-add; key login, no password stored)" >>$AH/memory/MEMORY.md
+      chown $AU:$AU $AH/memory/MEMORY.md
     fi
     log "SSH target $t is ready and saved."
   else
@@ -1422,7 +1498,7 @@ do_backup() {
   need_installed
   local out=${1:-/root/aioc-backup-$(date +%F).tgz}
   local extra=""; [[ -f /var/lib/vault/vault.enc ]] && extra="var/lib/vault/vault.enc"   # encrypted: useless without the passphrase; the agent-unlock key is NOT included
-  ( umask 077; tar -czf "$out" -C / --ignore-failed-read home/claude/memory home/claude/work $extra 2>/dev/null ) || true
+  ( umask 077; tar -czf "$out" -C / --ignore-failed-read ${AH#/}/memory ${AH#/}/work $extra 2>/dev/null ) || true
   chmod 600 "$out"
   log "Backup written to $out (memory + workspace${extra:+ + encrypted vault}; no token or login). Copy it out of the CT, e.g.: pct pull <CTID> $out ./"
 }
@@ -1430,7 +1506,7 @@ do_restore() {
   [[ -n ${1:-} && -f $1 ]] || die "Usage: aioc restore <backup.tgz>"
   need_installed
   yn "Restore memory and workspace from $1? Existing files with the same name are overwritten." y || cancel
-  tar -xzf "$1" -C / home/claude/memory home/claude/work
+  tar -xzf "$1" -C / ${AH#/}/memory ${AH#/}/work
   if tar -tzf "$1" var/lib/vault/vault.enc >/dev/null 2>&1; then
     if [[ ! -f /var/lib/vault/vault.enc ]]; then
       install -d -m 700 -o vault -g vault /var/lib/vault 2>/dev/null || install -d -m 700 /var/lib/vault
@@ -1438,28 +1514,28 @@ do_restore() {
       log "Encrypted vault restored: unlock it with your master passphrase (agent unlock must be enabled again: 'aioc vault auto on')."
     else warn "A vault already exists here: the one in the backup was not restored."; fi
   fi
-  chown -R claude:claude /home/claude/memory /home/claude/work
+  chown -R $AU:$AU $AH/memory $AH/work
   log "Restored. Settings are not part of the backup: use 'aioc reconfigure' and 'aioc link' on this container."
 }
 do_memory() {
-  need_installed; [[ -d /home/claude/memory ]] || die "Memory is disabled (reconfigure > sec)"
-  ${EDITOR:-nano} /home/claude/memory/INSTRUCTIONS.md
-  chown claude:claude /home/claude/memory/*.md
+  need_installed; [[ -d $AH/memory ]] || die "Memory is disabled (reconfigure > sec)"
+  ${EDITOR:-nano} $AH/memory/INSTRUCTIONS.md
+  chown $AU:$AU $AH/memory/*.md
 }
 do_uninstall() {
   need_installed
   if [[ $PVE_LEVEL != none ]]; then pve_revoke; fi
-  yn "This removes the service, users claude/pvebridge, the AI agent(s) (Claude Code / Antigravity), configuration AND the memory (/home/claude/memory). Back it up first if you want it. Continue?" n || cancel
+  yn "This removes the service, users claude/pvebridge, the AI agent(s) (Claude Code / Antigravity), configuration AND the memory ($AH/memory). Back it up first if you want it. Continue?" n || cancel
   systemctl disable --now aioc >/dev/null 2>&1 || true
   if systemctl cat vaultd >/dev/null 2>&1; then
     systemctl disable --now vaultd >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/vaultd.service /usr/local/bin/vault /usr/local/bin/vault-mcp /etc/tmpfiles.d/vault-key.conf; rm -rf /opt/vault /etc/vault
     if yn "Also delete the credential vault data (/var/lib/vault)? Without it the stored secrets are lost for good." n; then rm -rf /var/lib/vault; else warn "Vault data kept in /var/lib/vault (encrypted)."; fi
   fi
-  [[ ! -x $AGENT_HOME/agy ]] || agy_run agy remote-control stop >/dev/null 2>&1 || true
+  [[ ! -x $AGY_BIN ]] || agy_run agy remote-control stop >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/aioc.service /etc/sudoers.d/aioc /etc/sudoers.d/claude-full /usr/local/bin/pve-api /usr/local/bin/local-ai /usr/local/bin/claude /usr/local/bin/agy
   rm -rf /usr/local/lib/aioc /etc/claude /etc/claude-code "$CONF_DIR" /var/log/aioc /var/lib/aioc
-  userdel -r claude >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
+  userdel -r claude >/dev/null 2>&1 || true; userdel -r agy >/dev/null 2>&1 || true; userdel -r pvebridge >/dev/null 2>&1 || true
   systemctl daemon-reload
   log "Uninstalled. Remove the session at claude.ai (Settings > Claude Code) or antigravity.google.com. If the Proxmox user was not deleted: pveum user delete $(pve_uid)"
 }
