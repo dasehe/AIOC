@@ -61,7 +61,7 @@ sec_env() {
     fi
   fi
   if [[ $ENV_MODE == full ]]; then
-    msg "FULL environment: Claude becomes effectively root inside the CT (passwordless sudo).\n\nIt can read any secret in the CT, including the Proxmox token if you configure one. Your real limits are the Proxmox firewall and the token role: snapshot the CT first."
+    msg "FULL environment: $(agent_label) becomes effectively root inside the CT (passwordless sudo).\n\nIt can read any secret in the CT, including the Proxmox token if you configure one. Your real limits are the Proxmox firewall and the token role: snapshot the CT first."
   fi
 }
 pve_guided_cfg() {
@@ -78,7 +78,7 @@ pve_guided_cfg() {
   msg "You can change these permissions at any time in Proxmox: Datacenter > Permissions (group $PVE_GROUP). AIOC never overwrites them when you re-run the wizard, and Proxmox always enforces whatever the group has."
 }
 sec_pve() {
-  PVE_LEVEL=$(menu "Claude access level to the Proxmox API (must match the permissions of the Proxmox login Claude will use):" "$PVE_LEVEL" \
+  PVE_LEVEL=$(menu "$(agent_label) access level to the Proxmox API (must match the permissions of the Proxmox login $(agent_label) will use):" "$PVE_LEVEL" \
     none     "None (default): pve-api disabled" \
     readonly "Read-only: GET only" \
     operator "Read + operate (POST/PUT with confirmation, no DELETE)" \
@@ -86,10 +86,10 @@ sec_pve() {
   [[ $PVE_LEVEL != none ]] || return 0
   PVE_HOSTS=$(inp "Proxmox node IP(s) for the API, space-separated:" "$PVE_HOSTS")
   PVE_INSECURE=0; PVE_AUTO=0; PVE_AUTH=token; PVE_GUIDED=0; PVE_ROLE=""
-  ask_realm() { PVE_REALM=$(menu "Realm of the Proxmox user for Claude:" "$PVE_REALM" \
+  ask_realm() { PVE_REALM=$(menu "Realm of the Proxmox user for $(agent_label):" "$PVE_REALM" \
       pve "Proxmox VE authentication server: no Linux account (simplest)" \
       pam "Linux PAM: a real account on the Proxmox host (needed if you also want SSH logins to the host as that user)"); }
-  case $(menu "Which Proxmox login will Claude use? (never root after this setup)" guided \
+  case $(menu "Which Proxmox login will $(agent_label) use? (never root after this setup)" guided \
     guided "GUIDED (recommended): you type a Proxmox admin login ONCE (e.g. root@pam); AIOC creates user claude@pam, group AI-Administrators, API token and SSH key" \
     user  "An EXISTING Proxmox user + password that you already created with the permissions you want" \
     token "An EXISTING API token (user@pve!id=secret), or create one step by step (GUI/commands shown)" \
@@ -103,7 +103,7 @@ sec_pve() {
 sec_ssh() {
   local c t h m u adm apw nu sd list x
   if [[ $SSH_KEYS != yes ]]; then
-    yn "Let Claude SSH from this CT into other machines on your network?\n\nIt gets its own key; you add machines by IP, and AIOC can create a dedicated user on each (with an admin login you type once). Real access to those machines: restrict it on each target." n || { SSH_KEYS=no; SSH_TARGETS=""; return 0; }
+    yn "Let $(agent_label) SSH from this CT into other machines on your network?\n\nIt gets its own key; you add machines by IP, and AIOC can create a dedicated user on each (with an admin login you type once). Real access to those machines: restrict it on each target." n || { SSH_KEYS=no; SSH_TARGETS=""; return 0; }
     SSH_KEYS=yes
   fi
   while :; do
@@ -126,7 +126,7 @@ sec_ssh() {
             apw=$(pass "Password of $adm on $h (used once, not stored):")
             nu=$(inp "Name of the NEW user AIOC will create on $h:" claude)
             if [[ ! $nu =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then msg "Invalid user name (lowercase letters, digits, - and _)."; continue; fi
-            sd=0; if yn "Give '$nu' passwordless sudo (root-equivalent) on $h?\n\nYes = Claude can administer that machine fully. No = normal user; you can grant more later." "$([[ $ENV_MODE == full || $ENV_MODE == fullauto ]] && echo y || echo n)"; then sd=1; fi
+            sd=0; if yn "Give '$nu' passwordless sudo (root-equivalent) on $h?\n\nYes = $(agent_label) can administer that machine fully. No = normal user; you can grant more later." "$([[ $ENV_MODE == full || $ENV_MODE == fullauto ]] && echo y || echo n)"; then sd=1; fi
             t=$nu@$h; SSH_ADM[$t]=$adm; SSH_APW[$t]=$apw; SSH_SUDO[$t]=$sd;;
           install) u=$(inp "Existing user on $h:" root); t=$u@$h; SSH_PW[$t]=$(pass "Password of $t (used once, not stored):");;
           *)       u=$(inp "User on $h:" root); t=$u@$h;;
@@ -838,7 +838,7 @@ setup_vault() {
     chown vault:vault /etc/vault/tls.key; chmod 600 /etc/vault/tls.key; chmod 644 /etc/vault/tls.crt
   fi
   if [[ ! -f /etc/vault/config.json ]]; then   # created once: later runs keep your edits (language, allowed networks, port)
-    jq -n --argjson nets "$(vault_nets)" --arg lang "${LANG%%_*}" '{bind:"0.0.0.0",port:8443,allow:$nets,cert:"/etc/vault/tls.crt",key:"/etc/vault/tls.key",
+    jq -n --argjson nets "$(vault_nets)" --arg lang "$(l=${LANG:-en}; echo "${l%%_*}")" '{bind:"0.0.0.0",port:8443,allow:$nets,cert:"/etc/vault/tls.crt",key:"/etc/vault/tls.key",
        data:"/var/lib/vault",socket:"/run/vault/vault.sock",socket_group:"claude",agent_user:"claude",web:"/opt/vault/web",session_minutes:30,lang:(if $lang=="es" then "es" else "en" end)}' >/etc/vault/config.json
     chmod 644 /etc/vault/config.json
   fi
@@ -938,24 +938,24 @@ apply_all() {
 # ───────────── Actions ─────────────
 sec_full() {
   ENV_MODE=full; SEC_ASK=0; LINK_MODE=remote; PVE_LEVEL=none; SSH_KEYS=no; SSH_TARGETS=""; PVE_EXTRA=""
-  msg "FULL mode: Claude gets passwordless sudo in this CT and can install, download and connect to anything the CT's firewall allows.\n\nTake a Proxmox snapshot of this CT first. Next: (1) Proxmox of this CT, (2) other machines over SSH, (3) link your Claude account."
-  if yn "1/3 PROXMOX\n\nLet Claude manage the Proxmox host that runs this CT?\n\nYou type a Proxmox admin login ONCE (e.g. root@pam). AIOC then creates the user for Claude, the group AI-Administrators (if missing, with the permissions you choose) and an API token, and installs an SSH key. After that root is never used again. Permissions live on the group: narrow them any time in the Proxmox UI." y; then
+  msg "FULL mode: $(agent_label) gets passwordless sudo in this CT and can install, download and connect to anything the CT's firewall allows.\n\nTake a Proxmox snapshot of this CT first. Next: (1) Proxmox of this CT, (2) other machines over SSH, (3) link your $(agent_label) account."
+  if yn "1/3 PROXMOX\n\nLet $(agent_label) manage the Proxmox host that runs this CT?\n\nYou type a Proxmox admin login ONCE (e.g. root@pam). AIOC then creates the user for $(agent_label), the group AI-Administrators (if missing, with the permissions you choose) and an API token, and installs an SSH key. After that root is never used again. Permissions live on the group: narrow them any time in the Proxmox UI." y; then
     PVE_HOSTS=$(inp "IP of the Proxmox host that runs this CT:" "$PVE_HOSTS")
     pve_guided_cfg
   fi
-  if yn "2/3 OTHER MACHINES (SSH)\n\nAdd machines Claude should control over SSH?\n\nFor each one you give its IP and an ADMIN account + password (used once, never stored). AIOC creates a user for Claude there with this CT's key. If the machine is a Proxmox it also creates the user, the group AI-Administrators and a token there, so Claude works on it like on the local one." y; then
+  if yn "2/3 OTHER MACHINES (SSH)\n\nAdd machines $(agent_label) should control over SSH?\n\nFor each one you give its IP and an ADMIN account + password (used once, never stored). AIOC creates a user for $(agent_label) there with this CT's key. If the machine is a Proxmox it also creates the user, the group AI-Administrators and a token there, so $(agent_label) works on it like on the local one." y; then
     SSH_KEYS=yes; sec_ssh
   fi
 }
 sec_fullauto() {  # FULL AUTO: no restrictions; returns 1 if the user does not accept the risks
-  yn "FULL AUTO: READ THIS FIRST\n\nClaude gets control of everything with NO restrictions and NO confirmations:\n\n * root in this CT (passwordless sudo) and every tool\n * 'bypass permissions' mode: it runs, edits and deletes without asking\n * a root@pam API token: full control of Proxmox (host, VMs, CTs, storage, users)\n * optionally root SSH on the Proxmox host and admin on the machines you add\n\nA wrong instruction or a mistake can destroy VMs, data or your network, and it cannot be undone. Use snapshots/backups and a restrictive firewall on this CT, and do not run it where you cannot afford to lose data.\n\nDo you understand the risks and want FULL AUTO?" n || return 1
+  yn "FULL AUTO: READ THIS FIRST\n\n$(agent_label) gets control of everything with NO restrictions and NO confirmations:\n\n * root in this CT (passwordless sudo) and every tool\n * 'bypass permissions' mode: it runs, edits and deletes without asking\n * a root@pam API token: full control of Proxmox (host, VMs, CTs, storage, users)\n * optionally root SSH on the Proxmox host and admin on the machines you add\n\nA wrong instruction or a mistake can destroy VMs, data or your network, and it cannot be undone. Use snapshots/backups and a restrictive firewall on this CT, and do not run it where you cannot afford to lose data.\n\nDo you understand the risks and want FULL AUTO?" n || return 1
   ENV_MODE=fullauto; SEC_ASK=0; SEC_NOBYPASS=0; SEC_LOCKRULES=0; LINK_MODE=remote
   PVE_LEVEL=none; SSH_KEYS=no; SSH_TARGETS=""; PVE_EXTRA=""
-  if yn "1/2 PROXMOX (root)\n\nLet Claude control the Proxmox host that runs this CT as root?\n\nYou type the Proxmox ROOT login (root@pam) ONCE. AIOC creates an API token for root@pam and, if you accept, installs this CT's SSH key for root on the host. The password is NOT stored. Without this Claude has no Proxmox access." y; then
+  if yn "1/2 PROXMOX (root)\n\nLet $(agent_label) control the Proxmox host that runs this CT as root?\n\nYou type the Proxmox ROOT login (root@pam) ONCE. AIOC creates an API token for root@pam and, if you accept, installs this CT's SSH key for root on the host. The password is NOT stored. Without this $(agent_label) has no Proxmox access." y; then
     PVE_HOSTS=$(inp "IP of the Proxmox host that runs this CT:" "$PVE_HOSTS")
     PVE_AUTO=1; PVE_GUIDED=0; PVE_REALM=pam; PVE_PATH=/; PVE_AUTH=token; PVE_INSECURE=0; PVE_ROLE=""; PVE_LEVEL=admin
   fi
-  if yn "2/2 OTHER MACHINES (SSH)\n\nAdd machines Claude should control over SSH now?\n\nFor each one you give its IP and an ADMIN account + password (used once, never stored). AIOC creates a user for Claude there with passwordless sudo, and for a Proxmox host a root@pam API token.\n\nYou can also skip this and add machines later by telling Claude in the chat: it asks you for the host and an admin login, uses it once, and remembers only the host (never the password)." y; then
+  if yn "2/2 OTHER MACHINES (SSH)\n\nAdd machines $(agent_label) should control over SSH now?\n\nFor each one you give its IP and an ADMIN account + password (used once, never stored). AIOC creates a user for $(agent_label) there with passwordless sudo, and for a Proxmox host a root@pam API token.\n\nYou can also skip this and add machines later by telling $(agent_label) in the chat: it asks you for the host and an admin login, uses it once, and remembers only the host (never the password)." y; then
     SSH_KEYS=yes; sec_ssh
   fi
 }
@@ -991,7 +991,7 @@ local_models() {  # $1=url $2=token -> model ids (Ollama and LM Studio both serv
 }
 sec_local() {
   local b def tok mods m opts=()
-  b=$(menu "Local AI (optional): a model on your own hardware that Claude can use as a helper, and that can work in this CT's workspace.\n\nWhich local server?" "${LOCAL_AI:-none}" \
+  b=$(menu "Local AI (optional): a model on your own hardware that $(agent_label) can use as a helper, and that can work in this CT's workspace.\n\nWhich local server?" "${LOCAL_AI:-none}" \
     none     "No local AI" \
     ollama   "Ollama (default port 11434)" \
     lmstudio "LM Studio server (default port 1234)")
@@ -1222,12 +1222,12 @@ pve_root_provision() {  # FULL AUTO: API token of root@pam itself (privsep off: 
   log "Token created: root@pam!$tid (privilege separation off: all permissions of root@pam; Proxmox still refuses a few root-only operations to API tokens, such as LXC feature flags and the batch execute endpoint)."
   command -v sshpass >/dev/null || apt-get install -y -qq sshpass >/dev/null 2>&1 || true
   if [[ -s $kh ]]; then   # host key already confirmed while reading the CA
-    if yn "Also give Claude root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored)." y; then
+    if yn "Also give $(agent_label) root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored)." y; then
       pve_install_key root "$kh" || warn "Could not install the SSH key for root@$PVE_H; add it by hand (public key shown at the end)."
     fi
   else
     fp=$(ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null | ssh-keygen -lf - 2>/dev/null || true)
-    if [[ -n $fp ]] && command -v sshpass >/dev/null && yn "Also give Claude root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored).\n\nTrust this host key?\n\n$fp" y; then
+    if [[ -n $fp ]] && command -v sshpass >/dev/null && yn "Also give $(agent_label) root SSH on the Proxmox host $PVE_H?\n\nAIOC installs this CT's key for root there (using the password you typed, not stored).\n\nTrust this host key?\n\n$fp" y; then
       ssh-keyscan -T 5 -t ed25519 "$PVE_H" 2>/dev/null >"$kh"
       pve_install_key root "$kh" || warn "Could not install the SSH key for root@$PVE_H; add it by hand (public key shown at the end)."
     fi
