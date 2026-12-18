@@ -1485,8 +1485,23 @@ do_sshadd() {  # aioc ssh-add NEWUSER@HOST [--admin USER] [--no-sudo] --password
     die "Could not set up $t (see above)"
   fi
 }
+migrate_legacy_agent() {   # installs made before every agent had its own account ran Antigravity as 'claude': rename it to 'agy' (same uid, files and Google login are kept)
+  [[ $AI_PROVIDER == antigravity ]] && id claude &>/dev/null && ! id agy &>/dev/null && [[ -x /home/claude/.local/bin/agy ]] || return 0
+  log "Moving Antigravity to its own account 'agy' (same uid; your files and login are kept)…"
+  systemctl stop aioc >/dev/null 2>&1 || true
+  runuser -u claude -- env HOME=/home/claude XDG_RUNTIME_DIR=/run/user/$(id -u claude) /home/claude/.local/bin/agy remote-control stop >/dev/null 2>&1 || true
+  loginctl disable-linger claude >/dev/null 2>&1 || true
+  loginctl terminate-user claude >/dev/null 2>&1 || true
+  sleep 2; pkill -u claude >/dev/null 2>&1 || true; sleep 1
+  usermod -l agy -d /home/agy -m claude && groupmod -n agy claude
+  grep -rIl '/home/claude' /home/agy/.config /home/agy/.gemini /home/agy/memory /home/agy/.bashrc /home/agy/.profile 2>/dev/null | xargs -r sed -i 's#/home/claude#/home/agy#g'
+  rm -f /usr/local/bin/claude /usr/local/bin/agy /etc/sudoers.d/claude-full
+  AU=agy; AH=/home/agy; AGENT_HOME=/home/agy/.local/bin
+  if [[ -f /etc/vault/config.json ]]; then jq '.socket_group="agy" | .agent_user="agy"' /etc/vault/config.json >"$T/vcfg" && cat "$T/vcfg" >/etc/vault/config.json; systemctl restart vaultd >/dev/null 2>&1 || true; fi
+  ok "Account renamed: claude -> agy"
+}
 do_refresh() {
-  need_installed; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; restart_if_enabled
+  need_installed; migrate_legacy_agent; ensure_agent_user; keep_token; write_scripts; write_local; write_env; apply_sudo; write_memory; setup_vault; write_unit; restart_if_enabled
   log "Scripts and configuration re-applied (your settings and memory are untouched)."
 }
 do_update() {
