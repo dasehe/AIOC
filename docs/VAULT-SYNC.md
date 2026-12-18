@@ -129,8 +129,12 @@ Per client and space: `master-wins`, `local-wins`, `newest-wins` or **`ask` (def
 - "Vault master only" is a third install type next to Claude and Antigravity (no agent, no `claude`/`agy` account, no Remote Control; vault + sync + the web UI; recommended resources 1 vCPU, 512 MB).
 - In an AIOC with an agent, the vault step gets: *own vault only (default)* · *link to a master now* (IP + master password, once). Later: `aioc vault link` / `aioc vault unlink`, and the sync options in the web UI.
 
-## Still open (small)
+## Answers to the three small questions
 
-1. "Master password" = the master vault's **passphrase** (the owner's web login), or the root password of the master container? Proposed: the vault passphrase, used once over HTTPS with the pinned fingerprint confirmed by the owner.
-2. Default client policy proposed: `local-first` for entries created locally and `mirror` for spaces granted `read`.
-3. How often to remind about pending updates after "skip" (proposed: once per hour, at most).
+1. **"Master password" = the master vault's passphrase** (the owner's web login), typed once; the owner also confirms the master's certificate fingerprint. Not stored.
+2. **Default client policy: `local-first`**, and the user is **told it can be changed** (message at link time and in `vault status`). **The installer offers the choice** (`local-first` · `master-first` · `mirror` · `local-only`) so it can be left configured from the start.
+3. **Updates are offered with every change, when it applies**: during normal operation changes from the master are applied as they arrive; after an outage the first batch is held and the owner is asked (`vault sync apply` / `skip`, or the web banner); on `skip` the question comes back with the next change (no hourly timer).
+
+## Phase 1 scope (what is built first)
+
+Master/leaf identity, owner-authenticated enrolment, signed snapshot API, per-client rights on the master (`none`/`read`/`write`; only `read` is served in phase 1), read-only mirror on the client with the resolution policies, outage handling and the "update?" question, `vault link|unlink|sync|master …` CLI, installer: "Vault master only" and "link to a master" in the vault step. Web UI tabs and push/conflicts follow in phase 2.
