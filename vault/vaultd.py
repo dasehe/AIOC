@@ -388,12 +388,29 @@ class Core:
             self._save()
             changed = ",".join(sorted(clean))
         self.audit(actor, action, name, changed)
-        return self.get(name)
+        out = self.get(name)
+        note = SYNC.after_local_write(name, actor)      # outside the lock: it talks to the master
+        if note:
+            out["sync"] = note
+        return out
 
     def delete(self, name, actor):
         if (name or "").startswith("@"):
             try:
                 SYNC.delete_remote(name, actor)
+            except vsync.SyncError as e:
+                raise VaultError(str(e), e.code)
+            return
+        with self.lock:
+            self.need()
+            l = (self.data.get("sync") or {}).get("link")
+            if l and name not in self.data["entries"] and l.get("save") == "master" and "@%s/%s" % (l["hub_name"], name) in (self.data.get("mirror") or {}):
+                remote = "@%s/%s" % (l["hub_name"], name)      # the name only exists on the master: delete it there
+            else:
+                remote = None
+        if remote:
+            try:
+                SYNC.delete_remote(remote, actor)
             except vsync.SyncError as e:
                 raise VaultError(str(e), e.code)
             return
@@ -906,7 +923,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, SYNC.unlink())
             if op == "policy":
                 CORE.audit(actor, "sync_policy", "", json.dumps(d.get("default") or d.get("rules") or {})[:200])
-                return self.send(200, SYNC.set_policy(d.get("default"), d.get("rules"), d.get("conflict")))
+                return self.send(200, SYNC.set_policy(d.get("default"), d.get("rules"), d.get("conflict"), d.get("save")))
             raise VaultError(_("Unknown operation"))
         if path == "/api/hub":
             self.owner_only()

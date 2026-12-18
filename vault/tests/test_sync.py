@@ -186,6 +186,7 @@ class Write(unittest.TestCase):
         for n, g in ((cls.a, "write"), (cls.b, "read")):
             c, d = n.call("POST", "/api/sync", {"op": "link", "url": "127.0.0.1:%d" % cls.m.port, "passphrase": MP, "fingerprint": cls.fp, "policy": "local-first", "grant": g, "name": "client-" + g})
             assert c == 200, d
+            n.call("POST", "/api/sync", {"op": "policy", "save": "local"})     # these tests push explicitly
 
     @classmethod
     def tearDownClass(cls):
@@ -245,6 +246,65 @@ class Write(unittest.TestCase):
         hub = self.a.call("GET", "/api/sync")[1]["link"]["master_name"]
         c, d = self.a.call("DELETE", "/api/entry?name=@%s/net/switch" % hub); self.assertEqual(c, 200, d)
         self.assertEqual(self.m.secret("net/switch"), None)
+
+
+class Auto(unittest.TestCase):
+    """Default behaviour: what you save is also saved in the master."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.m, cls.a, cls.b = Node(cls.tmp, "master", MP), Node(cls.tmp, "a", LP), Node(cls.tmp, "b", LP)
+        for n in (cls.m, cls.a, cls.b):
+            n.start(); n.setup()
+        cls.m.call("POST", "/api/hub", {"op": "enable", "name": "master"})
+        cls.fp = cls.a.call("POST", "/api/sync", {"op": "probe", "url": "127.0.0.1:%d" % cls.m.port})[1]["fp"]
+        for n, g in ((cls.a, "write"), (cls.b, "read")):
+            c, d = n.call("POST", "/api/sync", {"op": "link", "url": "127.0.0.1:%d" % cls.m.port, "passphrase": MP, "fingerprint": cls.fp, "policy": "local-first", "grant": g, "name": "client-" + g})
+            assert c == 200, d
+
+    @classmethod
+    def tearDownClass(cls):
+        for n in (cls.m, cls.a, cls.b): n.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def now(self, *nodes):
+        for n in nodes: n.call("POST", "/api/sync", {"op": "now"})
+
+    def test_01_saving_also_saves_in_the_master(self):
+        self.assertEqual(self.a.call("GET", "/api/sync")[1]["link"]["save"], "master")
+        c, d = self.a.call("POST", "/api/entry", {"name": "net/router", "secret": "r-1", "group": "net"})
+        self.assertEqual(c, 200, d); self.assertIn("also saved in the master", d.get("sync", ""))
+        self.assertEqual(self.m.secret("net/router"), "r-1")
+        self.assertEqual(self.a.call("GET", "/api/sync")[1]["link"]["unsynced"], 0)
+        self.now(self.b); self.assertEqual(self.b.secret("net/router"), "r-1")
+
+    def test_02_changing_it_updates_the_master(self):
+        self.a.put("net/router", "r-2")
+        self.assertEqual(self.m.secret("net/router"), "r-2")
+        self.now(self.b); self.assertEqual(self.b.secret("net/router"), "r-2")
+
+    def test_03_deleting_deletes_in_the_master(self):
+        c, d = self.a.call("DELETE", "/api/entry?name=net/router"); self.assertEqual(c, 200, d)
+        self.assertEqual(self.m.secret("net/router"), None)
+
+    def test_04_without_write_right_it_stays_local_and_is_retried(self):
+        c, d = self.b.call("POST", "/api/entry", {"name": "net/b-only", "secret": "bb"})
+        self.assertIn("LOCAL only", d.get("sync", "")); self.assertEqual(self.b.secret("net/b-only"), "bb")
+        self.assertEqual(self.b.call("GET", "/api/sync")[1]["link"]["unsynced"], 1)
+        name = self.m.call("GET", "/api/hub")[1]["clients"]
+        cid = [x["name"] for x in name if x["rights"].get("all") == "read"][0]
+        self.m.call("POST", "/api/hub", {"op": "grant", "client": cid, "space": "all", "right": "write"})
+        self.now(self.b)
+        self.assertEqual(self.m.secret("net/b-only"), "bb")
+        self.assertEqual(self.b.call("GET", "/api/sync")[1]["link"]["unsynced"], 0)
+
+    def test_05_master_down_keeps_it_local_then_catches_up(self):
+        self.m.stop()
+        c, d = self.a.call("POST", "/api/entry", {"name": "net/offline", "secret": "oo"})
+        self.assertIn("LOCAL only", d.get("sync", "")); self.assertEqual(self.a.secret("net/offline"), "oo")
+        self.m.start(); self.m.unlock()
+        self.now(self.a)
+        self.assertEqual(self.m.secret("net/offline"), "oo")
 
 
 if __name__ == "__main__":

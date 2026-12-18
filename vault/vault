@@ -36,7 +36,9 @@ def print_sync(sy):
               % (l["master_name"], p["added"], p["changed"], p["removed"]))
     else:
         print(_("linked to master «%s» (%s): %d entries mirrored, last sync %s ago") % (l["master_name"], l["master"], l["mirrored"], ago(l["last_ok"])))
-    print(_("  policy: %s · conflicts: %s (change it with: vault sync policy local-first|master-first|mirror|local-only [--conflict ask|master-wins|local-wins|newest-wins])") % (pol, l.get("conflict", "ask")))
+    if l.get("unsynced"):
+        print(_("  %d local entries are not in the master yet (retried automatically; or: vault push '*')") % l["unsynced"])
+    print(_("  saving: %s · policy: %s · conflicts: %s (change it with: vault sync policy local-first|master-first|mirror|local-only [--conflict ask|master-wins|local-wins|newest-wins])") % (l.get("save", "local"), pol, l.get("conflict", "ask")))
     if l.get("last_error") and l["state"] != "down":
         print(_("  last error: ") + l["last_error"])
 
@@ -138,6 +140,8 @@ def cmd_sync(a):
             body["rules"] = rules
         if a.conflict:
             body["conflict"] = a.conflict
+        if a.save:
+            body["save"] = a.save
         r = vc.request("POST", "/api/sync", body)
         print_sync(r)
         return
@@ -256,6 +260,8 @@ def cmd_set(a):
         body["secret"] = sys.stdin.read().rstrip("\n")
     e = vc.request("POST", "/api/entry", body)
     print(_("saved: %s (secret: %s)") % (e["name"], _("yes") if e["has_secret"] else _("empty")))
+    if e.get("sync"):
+        print("  " + e["sync"])
 
 
 def cmd_delete(a):
@@ -337,6 +343,7 @@ def main():
     s.add_argument("action", nargs="?", default="status", choices=["status", "now", "apply", "skip", "policy"])
     s.add_argument("mode", nargs="?", choices=["local-first", "master-first", "mirror", "local-only"]); s.add_argument("--rule", action="append", help="PATTERN=MODE (policy per name pattern)")
     s.add_argument("--conflict", choices=["ask", "master-wins", "local-wins", "newest-wins"], help="what to do when your push meets a different master version (default: ask)")
+    s.add_argument("--save", choices=["master", "local"], help="where new entries are saved: also in the master (default) or only here")
     s.add_argument("--user-confirmed"); s.set_defaults(f=cmd_sync)
     s = sp.add_parser("push", help="copy local entries to the master (it needs `write` there); the master copy then replaces the local one")
     s.add_argument("names", nargs="+", help="entry names, or * for all"); s.add_argument("--keep-local", action="store_true"); s.add_argument("--force", action="store_true", help="yours wins over a different master version")

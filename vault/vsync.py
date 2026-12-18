@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 MODES = ("local-only", "local-first", "master-first", "mirror")
 CONFLICT = ("ask", "master-wins", "local-wins", "newest-wins")
+SAVE = ("master", "local")   # where a new/changed entry is saved: the master as well (default), or only here
 RIGHTS = ("none", "read", "write")
 SKEW = 120          # seconds of clock difference tolerated between client and master
 INTERVAL = 60       # normal poll period (seconds)
@@ -353,7 +354,7 @@ class Sync:
         with self.core.lock:
             s["link"] = {"host": host, "port": port, "fp": seen, "hub_id": data["hub_id"], "hub_name": data["hub_name"],
                          "client_id": data["client_id"], "client_name": data["client_name"], "policy": {"default": policy, "rules": {}},
-                         "rev": -1, "last_ok": 0, "down_since": 0, "last_error": "", "pending": None, "skipped_rev": None,
+                         "rev": -1, "last_ok": 0, "down_since": 0, "last_error": "", "pending": None, "skipped_rev": None, "save": "master", "unsynced": [],
                          "linked": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
             self.core._save()
         self.sync_now(initial=True)
@@ -368,7 +369,7 @@ class Sync:
             self.core._save()
         return self.status()
 
-    def set_policy(self, default=None, rules=None, conflict=None):
+    def set_policy(self, default=None, rules=None, conflict=None, save=None):
         with self.core.lock:
             self.core.need()
             l = self._link()
@@ -376,6 +377,10 @@ class Sync:
                 if default not in MODES:
                     raise SyncError("Policy must be one of: " + ", ".join(MODES))
                 l["policy"]["default"] = default
+            if save is not None:
+                if save not in SAVE:
+                    raise SyncError("Save mode must be one of: " + ", ".join(SAVE))
+                l["save"] = save
             if conflict is not None:
                 if conflict not in CONFLICT:
                     raise SyncError("Conflict mode must be one of: " + ", ".join(CONFLICT))
@@ -400,7 +405,7 @@ class Sync:
     def _put_remote(self, l, name, fields, base_ver, force=False):
         return self._call(l, "PUT", "/sync/v1/entry", {"name": name, "fields": fields, "base_ver": base_ver, "force": force})
 
-    def push(self, names, adopt=True, force=False, actor="system"):
+    def push(self, names, adopt=True, force=False, actor="system", refresh=True):
         """Copy local entries to the master. Default: the master copy replaces the local one (`adopt`), so every container sees one version."""
         results = []
         with self.core.lock:
@@ -449,8 +454,16 @@ class Sync:
                         self.core._save()
             results.append((n,) + res)
             self.core.audit(actor, "push", n, res[0])
-        self.sync_now(initial=True)
+        self._refresh_if_quiet(refresh)
         return results
+
+    def _refresh_if_quiet(self, refresh=True):
+        """Pull right after our own write, but never swallow a decision the owner still has to make (outage recovery / pending changes)."""
+        with self.core.lock:
+            l = self.core.data.get("sync", {}).get("link") or {}
+            quiet = not l.get("down_since") and not l.get("pending")
+        if refresh and quiet:
+            self.sync_now(initial=True)
 
     def adopt(self, names, force=False, actor="system"):
         """Drop local entries that are identical to the master's copy (or, with force, whatever differs) so the master version is the one in use."""
@@ -478,6 +491,47 @@ class Sync:
             self.core._save()
         return out
 
+    def autosave_wanted(self, name):
+        l = self.core.data.get("sync", {}).get("link")
+        return bool(l) and l.get("save", "local") == "master" and self.mode_for(name) in ("local-first", "master-first")
+
+    def after_local_write(self, name, actor):
+        """Called after a bare-name entry was saved locally: also save it in the master (default). Never raises: a failure keeps the local copy and is reported."""
+        if not self.autosave_wanted(name):
+            return ""
+        try:
+            n, st, note = self.push([name], adopt=True, actor=actor)[0]
+        except SyncError as e:
+            st, note = "error", str(e)
+        except Exception as e:   # noqa
+            st, note = "error", type(e).__name__
+        with self.core.lock:
+            l = self.core.data.get("sync", {}).get("link")
+            if l is not None:
+                un = [x for x in l.get("unsynced", []) if x != name]
+                if st not in ("pushed", "master-kept"):
+                    un.append(name)
+                l["unsynced"] = un
+                self.core._save()
+        if st in ("pushed", "master-kept"):
+            return "also saved in the master"
+        return "kept LOCAL only (%s): %s" % (st, note or "master unreachable; it is retried automatically")
+
+    def retry_unsynced(self):
+        with self.core.lock:
+            l = self.core.data.get("sync", {}).get("link")
+            names = [n for n in (l or {}).get("unsynced", []) if n in self.core.data["entries"]] if l else []
+        if not names or not self.autosave_wanted(names[0]):
+            return
+        try:
+            res = self.push(names, adopt=True, actor="system:retry", refresh=False)
+        except SyncError:
+            return
+        with self.core.lock:
+            l = self.core.data["sync"]["link"]
+            l["unsynced"] = [n for (n, st, _x) in res if st not in ("pushed", "master-kept")]
+            self.core._save()
+
     def write_through(self, name, fields, actor):
         """Writing to @master/name updates the master (if this client has write there) and refreshes the mirror."""
         with self.core.lock:
@@ -496,7 +550,7 @@ class Sync:
                 raise SyncError("Conflict: the master's copy changed since your last sync. Run `vault sync now`, review and retry.", 409)
             raise
         self.core.audit(actor, "write_master", bare, "ver %s" % r.get("ver"))
-        self.sync_now(initial=True)
+        self._refresh_if_quiet()
         return self.core._view()[0].get(name) and name
 
     def delete_remote(self, name, actor):
@@ -514,7 +568,7 @@ class Sync:
                 raise SyncError("Conflict: the master's copy changed since your last sync. Run `vault sync now`, review and retry.", 409)
             raise
         self.core.audit(actor, "delete_master", bare)
-        self.sync_now(initial=True)
+        self._refresh_if_quiet()
 
     # -- resolution (used by Core._view)
     def mode_for(self, bare):
@@ -584,6 +638,10 @@ class Sync:
                         l["rev"] = snap["rev"]
                         l["pending"] = None
                 self.core._save()
+        try:
+            self.retry_unsynced()
+        except Exception:   # noqa
+            pass
 
     def apply_pending(self, actor):
         with self.core.lock:
@@ -626,7 +684,7 @@ class Sync:
                 p = l.get("pending")
                 state = "pending" if p else ("down" if l.get("down_since") else "ok")
                 out["link"] = {"master": "%s:%s" % (l["host"], l["port"]), "master_name": l["hub_name"], "client": l["client_name"], "state": state,
-                               "mirrored": len(self.core.data.get("mirror", {})), "policy": l["policy"], "conflict": l.get("conflict", "ask"), "last_ok": l.get("last_ok", 0),
+                               "mirrored": len(self.core.data.get("mirror", {})), "policy": l["policy"], "conflict": l.get("conflict", "ask"), "save": l.get("save", "local"), "unsynced": len(l.get("unsynced", [])), "last_ok": l.get("last_ok", 0),
                                "down_since": l.get("down_since", 0), "last_error": l.get("last_error", ""),
                                "pending": {"added": len(p["added"]), "changed": len(p["changed"]), "removed": len(p["removed"])} if p else None}
             return out
