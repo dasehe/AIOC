@@ -91,11 +91,46 @@ Transport reuses the existing HTTPS port (`/sync/v1/*`) and the existing allowed
 | 3 | `proxy` and `remote-only` modes (case D) | medium |
 | 4 | Installer wizard option, global rules propagation, tombstone expiry, docs and tests | small |
 
-## Decisions we need from the owner
+## Decisions taken by the owner (they override anything above that differs)
 
-1. Will the master be a **dedicated container** without an AI agent? (recommended)
-2. May leaves **write** to the master, or is the master the only place to edit?
-3. Should the AI agent of a leaf see `@master/*` by default, or only what its policy allows explicitly?
-4. In `proxy` mode, when the master is down: fail, or serve the last copy with a warning?
-5. One master only, or can a leaf connect to **several** hubs (e.g. home and office)?
-6. Conflicts: is "hub wins, owner resolves in the UI" acceptable?
+1. **The master is an AIOC container installed in "Vault master only" mode**: the installer sets up the vault (web UI, sync API, audit) and **no AI agent**. The installer of an AIOC *with* an agent offers "own vault only · link to a master", and for the link it asks for the **master's IP and its password once** (not stored) to make the first connection; after that the leaf has its own signed key (replaces the enrolment token for the guided path; the token stays as the manual path).
+2. **Sync is configured on each client vault** (see "Client resolution policy").
+3. **Rights are set on the master, per client:** `none` (no access) · `read` (consult/mirror only) · `write` (may also push). Per space, as designed above.
+4. **Conflicts follow what is configured; when it is not clear, the end user is asked.**
+5. **If the master is down** and the client has a local vault, the client **keeps working with its local vault, warns that the master is down**, and when the master is back it **asks whether to update the data** (only if there is something to update and the client has the rights).
+
+## Resulting design details
+
+### Client resolution policy (per space or prefix, set on the client)
+
+| Policy | Lookup order | Typical use |
+|---|---|---|
+| `local-only` | local | no link for this space |
+| `local-first` | local, then master if the name is missing locally | own vault, master as a fallback |
+| `master-first` | master, then local if the master is unreachable or the name is missing | master is the source of truth |
+| `master-only` | master only (no local store for it) | case D |
+| `mirror` | local copy refreshed from the master (read-only) | case B, works offline |
+
+### Master: per-client rights
+
+A table on the master: client (name, key fingerprint, last seen) × space → `none | read | write`. Default for a new client: **`none`** until the owner grants something. Revoking is immediate.
+
+### Conflicts
+
+Per client and space: `master-wins`, `local-wins`, `newest-wins` or **`ask` (default)**. With `ask`, or when a rule cannot decide (both sides changed, no timestamp order, different `origin`), the entry goes to a **pending list**: shown in the web UI of the client (and of the master if the push came from a client), `vault status` says "N conflicts pending", and the agent is told to ask the owner instead of choosing. Nothing is overwritten while a conflict is pending.
+
+### Master down and back
+
+1. **Down:** requests fall back to the local vault (policies `local-first`, `master-first`, `mirror`); `master-only` fails with a clear message. The client shows a **banner** (web UI, `vault status`, a line the agent is instructed to relay once: "master vault unreachable, using the local copy").
+2. **Back:** the client compares and, if there are changes it may pull (or local changes it may push), **asks the owner** "master is back: update N entries? [review / update / skip]". Nothing changes silently; skipping keeps the local state and asks again later (never more than once per hour).
+
+### Installer integration
+
+- "Vault master only" is a third install type next to Claude and Antigravity (no agent, no `claude`/`agy` account, no Remote Control; vault + sync + the web UI; recommended resources 1 vCPU, 512 MB).
+- In an AIOC with an agent, the vault step gets: *own vault only (default)* · *link to a master now* (IP + master password, once). Later: `aioc vault link` / `aioc vault unlink`, and the sync options in the web UI.
+
+## Still open (small)
+
+1. "Master password" = the master vault's **passphrase** (the owner's web login), or the root password of the master container? Proposed: the vault passphrase, used once over HTTPS with the pinned fingerprint confirmed by the owner.
+2. Default client policy proposed: `local-first` for entries created locally and `mirror` for spaces granted `read`.
+3. How often to remind about pending updates after "skip" (proposed: once per hour, at most).
